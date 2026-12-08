@@ -36,6 +36,7 @@ class VAPOTrainer(GRPOTrainer):
         config: VAPOConfig | None = None,
         optimizer: Optimizer | None = None,
         value_optimizer: Optimizer | None = None,
+        precision: str = "fp32",
         **kwargs,
     ):
         algorithm = VAPOAlgorithm(
@@ -45,5 +46,6 @@ class VAPOTrainer(GRPOTrainer):
             optimizer=optimizer,
             value_optimizer=value_optimizer,
             config=config or VAPOConfig(),
+            precision=precision,
         )
         super().__init__(algorithm=algorithm, **kwargs)

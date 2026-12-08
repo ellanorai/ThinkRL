@@ -186,24 +186,22 @@ class KTOAlgorithm(BaseRLHFAlgorithm):
         self.policy_model.train()
         self.optimizer.zero_grad()
 
-        loss_dict = self.compute_loss(batch)
-        loss = loss_dict["loss"]
+        with self.mp.autocast():
+            loss_dict = self.compute_loss(batch)
+            loss = loss_dict["loss"]
 
-        loss.backward()
-
-        grad_norm = nn.utils.clip_grad_norm_(
-            self.policy_model.parameters(),
-            self.config.clip_grad_norm,
+        self.mp.backward(loss)
+        (grad_norm,) = self.mp.step_optimizers(
+            [(self.optimizer, self.policy_model)],
+            max_grad_norm=self.config.clip_grad_norm,
         )
-
-        self.optimizer.step()
 
         if self.use_vllm and self.vllm_client:
             self.sync_vllm_weights()
 
         # Return scalars
         metrics = {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()}
-        metrics["grad_norm"] = grad_norm.item()
+        metrics["grad_norm"] = grad_norm if grad_norm is not None else 0.0
 
         return metrics
 

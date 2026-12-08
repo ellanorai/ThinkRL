@@ -33,6 +33,7 @@ class DAPOTrainer(GRPOTrainer):
         ref_model: nn.Module | None = None,
         config: DAPOConfig | None = None,
         optimizer: Optimizer | None = None,
+        precision: str = "fp32",
         **kwargs,
     ):
         algorithm = DAPOAlgorithm(
@@ -40,5 +41,6 @@ class DAPOTrainer(GRPOTrainer):
             ref_model=ref_model,
             optimizer=optimizer,
             config=config or DAPOConfig(),
+            precision=precision,
         )
         super().__init__(algorithm=algorithm, **kwargs)

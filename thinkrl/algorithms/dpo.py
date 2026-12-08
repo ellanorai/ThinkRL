@@ -212,19 +212,16 @@ class DPOAlgorithm(BaseRLHFAlgorithm):
         self.policy_model.train()
         self.optimizer.zero_grad()
 
-        loss_dict = self.compute_loss(batch)
-        loss = loss_dict["loss"]
+        with self.mp.autocast():
+            loss_dict = self.compute_loss(batch)
+            loss = loss_dict["loss"]
 
-        loss.backward()
-
-        grad_norm = 0.0
-        if self.config.clip_grad_norm > 0:
-            grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
-                self.policy_model.parameters(), self.config.clip_grad_norm
-            )
-            grad_norm = float(grad_norm_tensor.item())
-
-        self.optimizer.step()
+        self.mp.backward(loss)
+        (grad_norm_val,) = self.mp.step_optimizers(
+            [(self.optimizer, self.policy_model)],
+            max_grad_norm=self.config.clip_grad_norm,
+        )
+        grad_norm = float(grad_norm_val) if grad_norm_val is not None else 0.0
 
         metrics = {k: float(v.item()) if isinstance(v, torch.Tensor) else float(v) for k, v in loss_dict.items()}
         metrics["grad_norm"] = grad_norm

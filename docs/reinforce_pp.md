@@ -16,7 +16,7 @@ reinforce-pp \
   --dataset-config main \
   --prompt-column question \
   --target-column answer \
-  --reward-fn reward_config.py:reward_fn \
+  --reward-fn examples/rewards/reward_config.py:reward_fn \
   -o ./outputs/gsm8k
 ```
 
@@ -66,42 +66,54 @@ pip install -e ".[sota]"
 | `--learning-rate`, `--lr` | `1e-6` | Learning rate |
 | `--batch-size`, `-b` | `4` | Per-device batch size |
 | `--grad-accum`, `-ga` | `1` | Gradient accumulation steps |
-| `--epochs` | `1` | Number of training epochs |
-| `--max-length` | `512` | Maximum sequence length |
+| `--epochs` | `1` | Passes over the prompt dataset |
+| `--max-steps` | `None` | Stop after N training steps (overrides `--epochs`) |
+| `--updates-per-rollout` | `1` | Optimisation passes per rollout batch |
+| `--max-length` | `512` | Maximum prompt length |
+| `--max-new-tokens` | `256` | Generation budget per completion |
+| `--clip-epsilon` | `0.2` | PPO clipping range |
 
 ### LoRA Arguments
 
 | Argument | Default | Description |
 |----------|---------|-------------|
 | `--lora-r` | `None` | LoRA rank (enables LoRA if set) |
-| `--lora-init` | `default` | Init type: `default`, `pissa`, `garbage` |
+| `--lora-alpha` | `16` | LoRA alpha scaling |
+| `--lora-init` | `default` | Init type: `default`, `gaussian`, `pissa`, `pissa_niter_[n]` |
+| `--load-in-4bit` | `False` | Load policy model in 4-bit (QLoRA) |
 
 ### Optimization Arguments
 
 | Argument | Default | Description |
 |----------|---------|-------------|
 | `--entropy-coeff` | `0.01` | Entropy bonus coefficient |
-| `--kl-coeff` | `0.1` | KL penalty coefficient |
-| `--bf16/--no-bf16` | `True` | Use bfloat16 precision |
-| `--fp16/--no-fp16` | `False` | Use float16 precision |
+| `--kl-coeff` | `0.1` | KL coefficient (`beta` in `general` mode, `k2` weight in `baseline` mode) |
+| `--precision` | `auto` | `auto`, `bf16`, `fp16` (AMP + GradScaler), or `fp32` (legacy `--bf16`/`--fp16` accepted) |
 | `--flash-attn` | `False` | Enable Flash Attention 2 |
 | `--gradient-checkpointing` | `False` | Save memory with checkpointing |
 | `--deepspeed` | `None` | Path to DeepSpeed config |
 
-### Logging Arguments
+### Logging, Checkpointing & Evaluation Arguments
 
 | Argument | Default | Description |
 |----------|---------|-------------|
 | `--logging-backend` | `tensorboard` | `tensorboard`, `wandb`, or `none` |
 | `--wandb-project` | `thinkrl-reinforce-pp` | W&B project name |
+| `--save-every` / `--max-checkpoints` | `0` / `5` | Periodic checkpointing under `OUTPUT_DIR/checkpoints` |
+| `--eval-split` / `--eval-every` / `--eval-max-samples` | `None` / `0` / all | Held-out evaluation during training |
+| `--inspect-every` | `0` | Print sample prompts, completions and rewards every N steps |
 
 ### Advanced Arguments
 
 | Argument | Default | Description |
 |----------|---------|-------------|
 | `--use-vllm` | `False` | Use vLLM for generation |
-| `--vllm-group-port` | `51216` | NCCL port for vLLM sync |
-| `--reward-fn` | `None` | Custom reward function path |
+| `--vllm-url` / `--vllm-group-port` / `--vllm-sync-world-size` | `http://localhost:8000` / `51216` / `2` | vLLM worker connection and NCCL weight sync |
+| `--system-prompt` / `--chat-template` | `None` / `True` | Optional system prompt (`math` preset available) and chat template toggle |
+| `--seed` | `42` | Random seed |
+| `--reward-fn` | `None` | Reward function, `path/to/module.py:func_name` |
+| `--remote-rm-url` | `None` | Reward model server to score with instead; pass exactly one of the two |
+| `--trust-remote-code` | off | Allow executing custom model code (was always on) |
 
 ---
 
@@ -116,7 +128,7 @@ ThinkRL includes a built-in `UniversalReward` that handles:
 - **Structure**: `<think>...</think><answer>...</answer>` format validation
 
 ```bash
-reinforce-pp ... --reward-fn reward_config.py:reward_fn
+reinforce-pp ... --reward-fn examples/rewards/reward_config.py:reward_fn
 ```
 
 ### Custom Reward Functions
@@ -199,7 +211,7 @@ reinforce-pp \
   --dataset-config main \
   --prompt-column question \
   --target-column answer \
-  --reward-fn reward_config.py:reward_fn \
+  --reward-fn examples/rewards/reward_config.py:reward_fn \
   -o ./outputs/gsm8k \
   --mode baseline \
   -g 4 \
@@ -222,7 +234,7 @@ reinforce-pp \
   --dataset-config sanitized \
   --prompt-column text \
   --target-column code \
-  --reward-fn reward_config.py:reward_fn \
+  --reward-fn examples/rewards/reward_config.py:reward_fn \
   -o ./outputs/mbpp \
   --logging-backend wandb
 ```

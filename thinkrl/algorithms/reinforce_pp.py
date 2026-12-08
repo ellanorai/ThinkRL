@@ -103,6 +103,8 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
             ref_model=ref_model,
             optimizer=optimizer,
             learning_rate=config.learning_rate,
+            clip_grad_norm=config.clip_grad_norm,
+            skip_dtype_check=bool(config.deepspeed and _DEEPSPEED_AVAILABLE),
             **kwargs,
         )
         self.config: REINFORCEPPConfig = config
@@ -153,6 +155,7 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
         self.policy_model.to(device)
         if self.ref_model is not None:
             self.ref_model.to(device)
+        self.mp.set_device(device)
         return self
 
     def _global_statistics(
@@ -402,35 +405,41 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
 
         self.policy_model.train()
 
-        # Only zero gradients at the start of accumulation
-        if not accumulate_grad:
+        # Scale loss for accumulation; gradients are cleared after each step below, so only
+        # zero upfront when not accumulating across steps.
+        grad_accum_steps = self.config.gradient_accumulation_steps
+        if grad_accum_steps <= 1:
             self.optimizer.zero_grad()
 
-        # Compute loss
-        loss_output = self.compute_loss(batch)
-        loss = loss_output["loss"]  # Raw tensor with grad
+        # Compute loss (under AMP autocast when not delegating precision to DeepSpeed)
+        use_ds = bool(self.config.deepspeed and _DEEPSPEED_AVAILABLE)
+        if use_ds:
+            loss_output = self.compute_loss(batch)
+            loss = loss_output["loss"]
+        else:
+            with self.mp.autocast():
+                loss_output = self.compute_loss(batch)
+                loss = loss_output["loss"]
         metrics = loss_output["metrics"]  # Detached dict
 
-        # Scale loss for accumulation
-        grad_accum_steps = self.config.gradient_accumulation_steps
         if grad_accum_steps > 1:
             loss = loss / grad_accum_steps
 
         # Backprop
-        if self.config.deepspeed and _DEEPSPEED_AVAILABLE:
+        if use_ds:
             self.policy_engine.backward(loss)
             if not accumulate_grad:
                 self.policy_engine.step()
         else:
-            loss.backward()
+            self.mp.backward(loss)
             if not accumulate_grad:
-                grad_norm = nn.utils.clip_grad_norm_(
-                    self.policy_model.parameters(),
-                    self.config.clip_grad_norm,
+                (grad_norm,) = self.mp.step_optimizers(
+                    [(self.optimizer, self.policy_model)],
+                    max_grad_norm=self.config.clip_grad_norm,
                 )
-                self.optimizer.step()
                 self.optimizer.zero_grad()
-                metrics["grad_norm"] = grad_norm.item()
+                if grad_norm is not None:
+                    metrics["grad_norm"] = grad_norm
 
         # Ensure all metrics are floats (for logging)
         return {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in metrics.items()}

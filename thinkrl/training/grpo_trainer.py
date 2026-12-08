@@ -13,6 +13,7 @@ from thinkrl.evaluation.periodic import build_periodic_evaluator
 from thinkrl.integration.vllm_client import VLLMClient
 from thinkrl.logging.rollout import RolloutInspector
 from thinkrl.training.distributed import unwrap_model, wrap_policy
+from thinkrl.training.rollout_tensors import build_local_rollout, build_vllm_rollout
 from thinkrl.utils.checkpoint import CheckpointManager, save_training_checkpoint
 from thinkrl.utils.logging import get_logger
 
@@ -87,20 +88,6 @@ class GRPOTrainer:
 
         self.config = config
 
-        # A group of outputs per prompt (G samples). Read off whichever config is in play,
-        # since a non-GRPO algorithm may not define group_size at all.
-        source_config = getattr(algorithm, "config", None) if algorithm is not None else config
-        num_return_sequences = getattr(source_config, "group_size", None) or GRPOConfig().group_size
-
-        self.generation_config = generation_config or GenerationConfig(
-            max_new_tokens=256,
-            do_sample=True,
-            temperature=1.0,
-            pad_token_id=tokenizer.pad_token_id,
-            eos_token_id=tokenizer.eos_token_id,
-            num_return_sequences=num_return_sequences,
-        )
-
         # Create Algorithm
         if algorithm is not None:
             self.algorithm = algorithm
@@ -117,6 +104,33 @@ class GRPOTrainer:
 
         # Ensure we bind to the instantiated config in the algorithm
         self.config = self.algorithm.config
+
+        # A group of outputs per prompt (G samples), read from the algorithm's own config
+        # once it exists. Reading it from the `config` argument missed a group_size passed
+        # as a keyword (GRPOTrainer(..., group_size=4)): the algorithm grouped by 4 while
+        # generation sampled the default 64 per prompt. A non-GRPO algorithm may not define
+        # group_size at all, hence the fallback.
+        group_size = getattr(self.algorithm.config, "group_size", None)
+        num_return_sequences = group_size or GRPOConfig().group_size
+
+        if generation_config is not None:
+            if group_size is not None and generation_config.num_return_sequences != group_size:
+                raise ValueError(
+                    f"generation_config.num_return_sequences={generation_config.num_return_sequences} "
+                    f"does not match the algorithm's group_size={group_size}. Advantages are "
+                    "normalised within groups of group_size, so every prompt must be sampled "
+                    "exactly that many times."
+                )
+            self.generation_config = generation_config
+        else:
+            self.generation_config = GenerationConfig(
+                max_new_tokens=256,
+                do_sample=True,
+                temperature=1.0,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=tokenizer.eos_token_id,
+                num_return_sequences=num_return_sequences,
+            )
 
         # Ensure models are on device
         self.algorithm.to(self.device)
@@ -150,6 +164,7 @@ class GRPOTrainer:
         eval_every: int = 0,
         eval_batch_size: int = 8,
         eval_max_new_tokens: int = 128,
+        metric_logger: Any = None,
     ):
         """
         Main training loop.
@@ -173,6 +188,10 @@ class GRPOTrainer:
             eval_every: Evaluate every N steps. 0 disables evaluation.
             eval_batch_size: Prompts per generation batch during evaluation.
             eval_max_new_tokens: Generation budget per prompt during evaluation.
+            metric_logger: Any object with `log(metrics: dict, step: int)`, such as
+                `thinkrl.logging.tensorboard.TensorBoardLogger`. Every step's training
+                metrics and every evaluation are sent to it. The GRPO CLI built one for its
+                default TensorBoard backend and never passed it here, so runs logged nothing.
         """
         inspector = RolloutInspector(every=inspect_every, num_samples=inspect_samples)
         evaluator = build_periodic_evaluator(
@@ -318,12 +337,15 @@ class GRPOTrainer:
                 del rollout_data
                 torch.cuda.empty_cache()
 
-                # Log to WandB
+                # Log to WandB and/or the metric logger
+                train_metrics = {
+                    f"train/{k}": v.item() if isinstance(v, torch.Tensor) else v for k, v in step_metrics.items()
+                }
+                train_metrics["train/rollout_reward_mean"] = rewards.mean().item()
                 if is_wandb_active:
-                    wandb_metrics = {
-                        f"train/{k}": v.item() if isinstance(v, torch.Tensor) else v for k, v in step_metrics.items()
-                    }
-                    wandb.log(wandb_metrics, step=step)
+                    wandb.log(train_metrics, step=step)
+                if metric_logger is not None:
+                    metric_logger.log(train_metrics, step=step)
 
                 if step % log_interval == 0:
                     loss_val = step_metrics.get("loss", 0.0)
@@ -346,6 +368,8 @@ class GRPOTrainer:
                     step_metrics = {**step_metrics, **eval_metrics}
                     if is_wandb_active:
                         wandb.log(eval_metrics, step=step)
+                    if metric_logger is not None:
+                        metric_logger.log(eval_metrics, step=step)
 
                 if save_every and step % save_every == 0:
                     checkpoint()
@@ -359,17 +383,22 @@ class GRPOTrainer:
         final_eval = evaluator.evaluate()
         if final_eval:
             step_metrics = {**step_metrics, **final_eval}
+            if is_wandb_active:
+                wandb.log(final_eval, step=step)
+            if metric_logger is not None:
+                metric_logger.log(final_eval, step=step)
         checkpoint()
 
     def make_experience(self, batch_prompts: dict[str, Any]) -> dict[str, torch.Tensor]:
         """
-        Generate rollouts and compute log probs.
+        Generate rollouts and build the tensors the algorithm trains on.
 
         Workflow:
-        1. Expand each prompt G times (where G = `group_size`).
-        2. Leverage `use_vllm` to dispatch high-throughput generation requests to the vLLM server,
-           or perform local `policy_model.generate`.
-        3. Splice generation chunks, append `labels`, and extract `old_log_probs` natively.
+        1. Sample G = `group_size` completions per prompt, prompt-major, either from the
+           vLLM worker (`use_vllm`) or with a local `policy_model.generate`.
+        2. Build `input_ids`, `attention_mask` and `labels` with `rollout_tensors`, which
+           masks the prompt and everything after each completion's first EOS, and, from
+           vLLM, `old_log_probs` aligned with `labels`.
         """
         prompts_text = batch_prompts["prompt_text"]
         input_ids = batch_prompts["input_ids"].to(self.device)
@@ -381,7 +410,6 @@ class GRPOTrainer:
             expanded_prompts = []
             for p in prompts_text:
                 expanded_prompts.extend([p] * num_return_sequences)
-            prompts_text = expanded_prompts
 
             input_ids = input_ids.repeat_interleave(num_return_sequences, dim=0)
             attention_mask = attention_mask.repeat_interleave(num_return_sequences, dim=0)
@@ -391,94 +419,39 @@ class GRPOTrainer:
                 "top_p": getattr(self.generation_config, "top_p", 1.0),
             }
 
-            output = self.vllm_client.generate(prompts_text, params, return_logprobs=True)
+            output = self.vllm_client.generate(expanded_prompts, params, return_logprobs=True)
 
-            completions_text = output["text"]
-            token_ids_list = output["token_ids"]
-            log_probs_list = output["log_probs"]
-
-            generated_ids = [torch.tensor(ids, dtype=torch.long, device=self.device) for ids in token_ids_list]
-            generated_ids_padded = torch.nn.utils.rnn.pad_sequence(
-                generated_ids, batch_first=True, padding_value=self.tokenizer.pad_token_id
+            result = build_vllm_rollout(
+                prompt_input_ids=input_ids,
+                prompt_attention_mask=attention_mask,
+                generated_token_ids=output["token_ids"],
+                pad_token_id=self.tokenizer.pad_token_id,
+                log_probs=output.get("log_probs"),
             )
-
-            full_sequences = []
-            labels = []
-            old_log_probs_list = []
-            has_valid_logprobs = bool(log_probs_list) and all(len(lp) > 0 for lp in log_probs_list)
-
-            for i in range(len(prompts_text)):
-                curr_input_ids = input_ids[i][attention_mask[i] == 1]
-                curr_gen_ids = generated_ids[i]
-
-                curr_full = torch.cat([curr_input_ids, curr_gen_ids])
-                full_sequences.append(curr_full)
-
-                curr_labels = curr_full.clone()
-                curr_labels[: len(curr_input_ids)] = -100
-                labels.append(curr_labels)
-
-                if has_valid_logprobs:
-                    curr_log_probs = torch.tensor(log_probs_list[i], dtype=torch.float, device=self.device)
-                    full_log_probs = torch.zeros(len(curr_full), device=self.device)
-                    num_prompt_tokens = len(curr_input_ids)
-                    start_pos = num_prompt_tokens - 1
-                    end_pos = min(start_pos + len(curr_log_probs), len(full_log_probs))
-                    use_len = end_pos - start_pos
-                    full_log_probs[start_pos:end_pos] = curr_log_probs[:use_len]
-                    old_log_probs_list.append(full_log_probs)
-
-            full_sequences_padded = torch.nn.utils.rnn.pad_sequence(
-                full_sequences, batch_first=True, padding_value=self.tokenizer.pad_token_id
-            )
-            labels_padded = torch.nn.utils.rnn.pad_sequence(labels, batch_first=True, padding_value=-100)
-
-            result = {
-                "input_ids": full_sequences_padded,
-                "attention_mask": (full_sequences_padded != self.tokenizer.pad_token_id).long(),
-                "labels": labels_padded,
-                "generated_ids": generated_ids_padded,
-                "completions_text": completions_text,
-            }
-
-            if has_valid_logprobs and old_log_probs_list:
-                result["old_log_probs"] = torch.nn.utils.rnn.pad_sequence(
-                    old_log_probs_list, batch_first=True, padding_value=0.0
-                )
-
+            result["completions_text"] = output["text"]
             return result
 
-        else:
-            with torch.no_grad():
-                # DDP proxies forward, not generate, so this goes to the module beneath.
-                policy = unwrap_model(self.algorithm.policy_model)
-                policy.eval()
-                outputs = policy.generate(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    max_new_tokens=self.generation_config.max_new_tokens,
-                    do_sample=self.generation_config.do_sample,
-                    temperature=self.generation_config.temperature,
-                    top_p=getattr(self.generation_config, "top_p", 1.0),
-                    top_k=getattr(self.generation_config, "top_k", 50),
-                    num_return_sequences=self.generation_config.num_return_sequences,
-                    pad_token_id=self.tokenizer.pad_token_id,
-                    eos_token_id=self.tokenizer.eos_token_id,
-                )
+        with torch.no_grad():
+            # DDP proxies forward, not generate, so this goes to the module beneath.
+            policy = unwrap_model(self.algorithm.policy_model)
+            policy.eval()
+            sequences = policy.generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                max_new_tokens=self.generation_config.max_new_tokens,
+                do_sample=self.generation_config.do_sample,
+                temperature=self.generation_config.temperature,
+                top_p=getattr(self.generation_config, "top_p", 1.0),
+                top_k=getattr(self.generation_config, "top_k", 50),
+                num_return_sequences=num_return_sequences,
+                pad_token_id=self.tokenizer.pad_token_id,
+                eos_token_id=self.tokenizer.eos_token_id,
+            )
+            policy.train()
 
-                policy.train()
-
-                full_sequences = outputs
-
-                input_len = input_ids.shape[1]
-                generated_ids = full_sequences[:, input_len:]
-
-                labels = full_sequences.clone()
-                labels[:, :input_len] = -100
-
-            return {
-                "input_ids": full_sequences,
-                "attention_mask": (full_sequences != self.tokenizer.pad_token_id).long(),
-                "labels": labels,
-                "generated_ids": generated_ids,
-            }
+        # generate() repeats each prompt num_return_sequences times, prompt-major.
+        return build_local_rollout(
+            sequences,
+            prompt_attention_mask=attention_mask.repeat_interleave(num_return_sequences, dim=0),
+            eos_token_id=self.tokenizer.eos_token_id,
+        )

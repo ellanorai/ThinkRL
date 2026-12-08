@@ -40,47 +40,47 @@ def mock_tokenizer():
         yield mock
 
 
-def test_dapo_reaches_the_trainer(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
-    result = runner.invoke(app, BASE)
+def test_dapo_reaches_the_trainer(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer, reward_args):
+    result = runner.invoke(app, [*BASE, *reward_args, *reward_args])
 
     assert result.exit_code == 0, result.output
     mock_trainer.assert_called_once()
     mock_trainer.return_value.train.assert_called_once()
 
 
-def test_dapo_loads_only_the_policy_without_a_ref_model(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
-    runner.invoke(app, BASE)
+def test_dapo_loads_only_the_policy_without_a_ref_model(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer, reward_args):
+    runner.invoke(app, [*BASE, *reward_args, *reward_args])
 
     model_types = [kwargs["model_type"] for _, kwargs in mock_get_model.call_args_list]
     assert "actor" in model_types
     assert "ref" not in model_types
 
 
-def test_dapo_kl_coeff_without_ref_model_is_refused(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
-    result = runner.invoke(app, [*BASE, "--kl-coeff", "0.04"])
+def test_dapo_kl_coeff_without_ref_model_is_refused(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer, reward_args):
+    result = runner.invoke(app, [*BASE, *reward_args, "--kl-coeff", "0.04"])
 
     assert result.exit_code != 0
     assert "requires a reference model" in result.output
 
 
-def test_dapo_epsilon_range_reaches_the_config(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
-    runner.invoke(app, [*BASE, "--epsilon-low", "0.1", "--epsilon-high", "0.3"])
+def test_dapo_epsilon_range_reaches_the_config(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer, reward_args):
+    runner.invoke(app, [*BASE, *reward_args, "--epsilon-low", "0.1", "--epsilon-high", "0.3"])
 
     _, kwargs = mock_trainer.call_args
     assert kwargs["config"].epsilon_low == 0.1
     assert kwargs["config"].epsilon_high == 0.3
 
 
-def test_dapo_group_size_reaches_generation_config(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
-    runner.invoke(app, [*BASE, "--group-size", "8"])
+def test_dapo_group_size_reaches_generation_config(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer, reward_args):
+    runner.invoke(app, [*BASE, *reward_args, "--group-size", "8"])
 
     _, kwargs = mock_trainer.call_args
     assert kwargs["generation_config"].num_return_sequences == 8
     assert kwargs["config"].group_size == 8
 
 
-def test_dapo_dry_run_does_not_train(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
-    result = runner.invoke(app, [*BASE, "--dry-run"])
+def test_dapo_dry_run_does_not_train(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer, reward_args):
+    result = runner.invoke(app, [*BASE, *reward_args, "--dry-run"])
 
     assert result.exit_code == 0, result.output
     mock_trainer.return_value.train.assert_not_called()

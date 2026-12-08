@@ -22,7 +22,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from thinkrl.data.packing import PackedDataset
-from thinkrl.training.mixed_precision import check_optimizable_dtype
+from thinkrl.training.mixed_precision import MixedPrecisionTrainer, check_optimizable_dtype
 from thinkrl.utils.logging import get_logger
 
 
@@ -156,13 +156,21 @@ class SFTTrainer:
         # Setup device
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        # Setup dtype
+        # Setup dtype & mixed precision helper (handles autocast + FP16 GradScaler)
         if self.args.bf16:
             self.dtype = torch.bfloat16
+            precision = "bf16"
         elif self.args.fp16:
             self.dtype = torch.float16
+            precision = "fp16"
         else:
             self.dtype = torch.float32
+            precision = "fp32"
+        self.mp = MixedPrecisionTrainer(
+            precision=precision,
+            max_grad_norm=self.args.max_grad_norm,
+            device=self.device.type,
+        )
 
         # Ensure pad token
         if self.tokenizer and self.tokenizer.pad_token is None:
@@ -463,11 +471,7 @@ class SFTTrainer:
                 batch = {k: v.to(self.device) for k, v in batch.items()}
 
                 # Forward pass
-                if self.args.bf16 or self.args.fp16:
-                    with torch.autocast(device_type="cuda", dtype=self.dtype):
-                        loss = self.compute_loss(self.model, batch)
-                        loss = loss / self.args.gradient_accumulation_steps
-                else:
+                with self.mp.autocast():
                     loss = self.compute_loss(self.model, batch)
                     loss = loss / self.args.gradient_accumulation_steps
 
@@ -481,12 +485,14 @@ class SFTTrainer:
                     self.model_engine.step()
                     # DS handles gradient accumulation and zero_grad internally
                 else:
-                    loss.backward()
+                    self.mp.backward(loss)
 
                     # Gradient accumulation
                     if (step + 1) % self.args.gradient_accumulation_steps == 0:
-                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.args.max_grad_norm)
-                        self.optimizer.step()
+                        self.mp.step_optimizers(
+                            [(self.optimizer, self.model)],
+                            max_grad_norm=self.args.max_grad_norm,
+                        )
                         self.scheduler.step()
                         self.optimizer.zero_grad()
 
@@ -591,7 +597,7 @@ class SFTTrainer:
                 batch = {k: v.to(self.device) for k, v in batch.items()}
 
                 if self.args.bf16 or self.args.fp16:
-                    with torch.autocast(device_type="cuda", dtype=self.dtype):
+                    with torch.autocast(device_type=self.device.type, dtype=self.dtype):
                         loss = self.compute_loss(self.model, batch)
                 else:
                     loss = self.compute_loss(self.model, batch)

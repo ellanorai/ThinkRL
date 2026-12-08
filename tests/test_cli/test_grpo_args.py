@@ -43,7 +43,7 @@ def mock_tokenizer():
         yield mock
 
 
-def test_grpo_args_fp16(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
+def test_grpo_args_fp16(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer, reward_args):
     """Test that --fp16 flag is correctly passed."""
     result = runner.invoke(
         app,
@@ -55,6 +55,7 @@ def test_grpo_args_fp16(mock_trainer, mock_get_model, mock_dataset, mock_tokeniz
             "gpt2",
             "--dataset",
             "fake_dataset",
+            *reward_args,
             "--fp16",
             "--batch-size",
             "4",
@@ -69,7 +70,7 @@ def test_grpo_args_fp16(mock_trainer, mock_get_model, mock_dataset, mock_tokeniz
     assert kwargs.get("bf16") is False
 
 
-def test_grpo_args_lora_init(mock_trainer, mock_dataset, mock_tokenizer, mock_get_model):
+def test_grpo_args_lora_init(mock_trainer, mock_dataset, mock_tokenizer, mock_get_model, reward_args):
     """Test that --lora-init flag is passed."""
     result = runner.invoke(
         app,
@@ -81,17 +82,18 @@ def test_grpo_args_lora_init(mock_trainer, mock_dataset, mock_tokenizer, mock_ge
             "gpt2",
             "--dataset",
             "fake_dataset",
+            *reward_args,
             "--lora-init",
             "pissa",
         ],
     )
 
-    assert result.exit_code == 0
-    _, kwargs = mock_get_model.call_args
+    assert result.exit_code == 0, result.output
+    (kwargs,) = [kw for _, kw in mock_get_model.call_args_list if kw["model_type"] == "actor"]
     assert kwargs.get("lora_init_type") == "pissa"
 
 
-def test_grpo_args_max_samples(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
+def test_grpo_args_max_samples(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer, reward_args):
     """Test that --max-samples, --max-length, and --group-size are passed."""
     result = runner.invoke(
         app,
@@ -103,6 +105,7 @@ def test_grpo_args_max_samples(mock_trainer, mock_get_model, mock_dataset, mock_
             "gpt2",
             "--dataset",
             "fake_dataset",
+            *reward_args,
             "--max-samples",
             "100",
             "--max-length",

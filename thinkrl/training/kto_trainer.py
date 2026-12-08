@@ -10,6 +10,7 @@ from thinkrl.data.datasets import RLHFDataset
 from thinkrl.data.loaders import RLHFDataLoader
 from thinkrl.integration.vllm_client import VLLMClient
 from thinkrl.models.actor import Actor
+from thinkrl.training.rollout_tensors import build_local_rollout, build_vllm_rollout
 from thinkrl.utils.logging import get_logger
 from thinkrl.utils.metrics import MetricsTracker
 
@@ -243,6 +244,9 @@ class KTOTrainer:
     def make_experience(self, batch_prompts: dict[str, Any]) -> dict[str, Any]:
         """
         Generate rollouts.
+
+        `rollout_tensors` builds the training tensors for both paths, masking the prompt
+        and everything after each completion's first EOS.
         """
         prompts_text = batch_prompts["prompt_text"]
         input_ids = batch_prompts["input_ids"].to(self.device)
@@ -254,7 +258,6 @@ class KTOTrainer:
             expanded_prompts = []
             for p in prompts_text:
                 expanded_prompts.extend([p] * num_return_sequences)
-            prompts_text = expanded_prompts
 
             input_ids = input_ids.repeat_interleave(num_return_sequences, dim=0)
             attention_mask = attention_mask.repeat_interleave(num_return_sequences, dim=0)
@@ -265,74 +268,38 @@ class KTOTrainer:
             }
 
             assert self.vllm_client is not None
-            output = self.vllm_client.generate(prompts_text, params, return_logprobs=False)
+            output = self.vllm_client.generate(expanded_prompts, params, return_logprobs=False)
 
-            completions_text = output["text"]
-            token_ids_list = output["token_ids"]
-
-            generated_ids = [torch.tensor(ids, dtype=torch.long, device=self.device) for ids in token_ids_list]
-            generated_ids_padded = torch.nn.utils.rnn.pad_sequence(
-                generated_ids, batch_first=True, padding_value=self.tokenizer.pad_token_id
+            result: dict[str, Any] = build_vllm_rollout(
+                prompt_input_ids=input_ids,
+                prompt_attention_mask=attention_mask,
+                generated_token_ids=output["token_ids"],
+                pad_token_id=self.tokenizer.pad_token_id,
             )
-
-            full_sequences = []
-            labels = []
-
-            for i in range(len(prompts_text)):
-                curr_input_ids = input_ids[i][attention_mask[i] == 1]
-                curr_gen_ids = generated_ids[i]
-
-                curr_full = torch.cat([curr_input_ids, curr_gen_ids])
-                full_sequences.append(curr_full)
-
-                curr_labels = curr_full.clone()
-                curr_labels[: len(curr_input_ids)] = -100
-                labels.append(curr_labels)
-
-            full_sequences_padded = torch.nn.utils.rnn.pad_sequence(
-                full_sequences, batch_first=True, padding_value=self.tokenizer.pad_token_id
-            )
-            labels_padded = torch.nn.utils.rnn.pad_sequence(labels, batch_first=True, padding_value=-100)
-
-            result = {
-                "input_ids": full_sequences_padded,
-                "attention_mask": (full_sequences_padded != self.tokenizer.pad_token_id).long(),
-                "labels": labels_padded,
-                "generated_ids": generated_ids_padded,
-                "completions_text": completions_text,
-            }
-
+            result["completions_text"] = output["text"]
             return result
 
-        else:
-            with torch.no_grad():
-                self.algorithm.policy_model.eval()
-                outputs = cast(Actor, self.algorithm.policy_model).generate(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    max_new_tokens=self.generation_config.max_new_tokens,
-                    do_sample=self.generation_config.do_sample,
-                    temperature=self.generation_config.temperature,
-                    top_p=getattr(self.generation_config, "top_p", 1.0),
-                    top_k=getattr(self.generation_config, "top_k", 50),
-                    num_return_sequences=self.generation_config.num_return_sequences,
-                    pad_token_id=self.tokenizer.pad_token_id,
-                    eos_token_id=self.tokenizer.eos_token_id,
-                )
+        with torch.no_grad():
+            self.algorithm.policy_model.eval()
+            sequences = cast(Actor, self.algorithm.policy_model).generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                max_new_tokens=self.generation_config.max_new_tokens,
+                do_sample=self.generation_config.do_sample,
+                temperature=self.generation_config.temperature,
+                top_p=getattr(self.generation_config, "top_p", 1.0),
+                top_k=getattr(self.generation_config, "top_k", 50),
+                num_return_sequences=num_return_sequences,
+                pad_token_id=self.tokenizer.pad_token_id,
+                eos_token_id=self.tokenizer.eos_token_id,
+            )
+            self.algorithm.policy_model.train()
 
-                self.algorithm.policy_model.train()
-
-                full_sequences = outputs
-
-                input_len = input_ids.shape[1]
-                generated_ids = full_sequences[:, input_len:]
-
-                labels = full_sequences.clone()
-                labels[:, :input_len] = -100
-
-            return {
-                "input_ids": full_sequences,
-                "attention_mask": (full_sequences != self.tokenizer.pad_token_id).long(),
-                "labels": labels,
-                "generated_ids": generated_ids,
-            }
+        # generate() repeats each prompt num_return_sequences times, prompt-major.
+        return dict(
+            build_local_rollout(
+                sequences,
+                prompt_attention_mask=attention_mask.repeat_interleave(num_return_sequences, dim=0),
+                eos_token_id=self.tokenizer.eos_token_id,
+            )
+        )

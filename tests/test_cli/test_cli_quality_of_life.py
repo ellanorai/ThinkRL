@@ -38,7 +38,7 @@ def test_completion_is_available():
     """add_completion=False previously removed functionality Typer supplies for free."""
     result = runner.invoke(app, ["--help"])
 
-    assert "--install-completion" in _plain(result.stdout)
+    assert "--Install-completion" in _plain(result.stdout)
 
 
 def test_stub_detection_matches_the_registry():

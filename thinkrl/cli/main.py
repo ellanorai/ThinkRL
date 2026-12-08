@@ -55,6 +55,35 @@ TRAINABLE_FROM_CONFIG = {"grpo"}
 # Re-exported rather than redefined: tests/test_cli/test_cli_quality_of_life.py imports
 # _is_stub from here, and two copies of "which algorithms are real" would drift.
 from thinkrl.algorithms import is_stub as _is_stub  # noqa: E402
+from thinkrl.cli.options import (  # noqa: E402
+    CHECKPOINTING_PANEL,
+    CORE_PANEL,
+    DATA_PANEL,
+    EVALUATION_PANEL,
+    GENERATION_PANEL,
+    LOGGING_PANEL,
+    LORA_INIT_HELP,
+    MEMORY_PANEL,
+    MISC_PANEL,
+    MODEL_PANEL,
+    OPTIMIZATION_PANEL,
+    PRECISION_HELP,
+    SYSTEM_PROMPT_HELP,
+    VLLM_PANEL,
+    UmbrellaHelpCommand,
+    UmbrellaHelpGroup,
+    resolve_precision,
+    resolve_system_prompt,
+)
+from thinkrl.cli.rewards import (  # noqa: E402
+    REMOTE_RM_HELP,
+    build_reward,
+    load_reward_fn,
+    require_one_reward_source,
+)
+
+
+REINFORCE_PP_PANEL = "Reinforce_pp"
 
 
 def _resolve_algorithm_name(cfg) -> str:
@@ -102,7 +131,6 @@ def _run_training(cfg, resume=None) -> None:
         )
         raise typer.Exit(code=1)
 
-    import torch
     from transformers import AutoTokenizer
 
     from thinkrl.algorithms.grpo import GRPOConfig
@@ -114,7 +142,20 @@ def _run_training(cfg, resume=None) -> None:
         typer.echo("Error: config `data.dataset` is required to train.", err=True)
         raise typer.Exit(code=1)
 
+    if not cfg.data.reward_fn:
+        # The trainer used to get a placeholder reward, the completion's character length,
+        # because the schema had nowhere to name one.
+        typer.echo(
+            "Error: config `data.reward_fn` is required to train: path/to/module.py:func_name.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    # Load reward before models so a typo in data.reward_fn fails immediately.
+    reward_fn = load_reward_fn(cfg.data.reward_fn)
+
     ref_name = cfg.model.ref_model_name_or_path or cfg.model.name_or_path
+    resolved_precision = "fp16" if cfg.distributed.fp16 else ("bf16" if cfg.distributed.bf16 else "fp32")
 
     typer.echo("Loading tokenizer and models...")
     tokenizer = AutoTokenizer.from_pretrained(
@@ -126,8 +167,8 @@ def _run_training(cfg, resume=None) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
     model_kwargs = dict(
-        bf16=cfg.distributed.bf16,
-        fp16=cfg.distributed.fp16,
+        bf16=resolved_precision == "bf16",
+        fp16=resolved_precision == "fp16",
         trust_remote_code=cfg.model.trust_remote_code,
         use_flash_attention=cfg.model.use_flash_attention,
     )
@@ -143,18 +184,9 @@ def _run_training(cfg, resume=None) -> None:
         tokenizer=tokenizer,
         split=cfg.data.dataset_split,
         prompt_column=cfg.data.prompt_column,
+        target_column=cfg.data.target_column,
         max_length=cfg.data.max_length,
     )
-
-    def reward_fn(prompts, completions, **kwargs):
-        """Placeholder reward until the config carries one.
-
-        Length-based, so it is obviously a placeholder rather than something that looks
-        trained. `data.reward_fn` is not part of the schema yet.
-        """
-        return torch.tensor([float(len(c)) for c in completions])
-
-    typer.echo("Warning: no reward function in the config schema yet; using a length-based placeholder.")
 
     trainer = GRPOTrainer(
         model=policy_model,
@@ -164,10 +196,11 @@ def _run_training(cfg, resume=None) -> None:
         reward_fn=reward_fn,
         config=GRPOConfig(
             learning_rate=_algorithm_field(cfg, "learning_rate", 1e-6),
-            group_size=_algorithm_field(cfg, "group_size", 64),
+            group_size=_algorithm_field(cfg, "group_size", 8),
             beta=_algorithm_field(cfg, "beta", 0.04),
             n_epochs=_algorithm_field(cfg, "n_epochs", 1),
         ),
+        precision=resolved_precision,
     )
 
     batch_size = cfg.distributed.micro_batch_size
@@ -198,7 +231,10 @@ if TYPER_AVAILABLE:
         name="thinkrl",
         help="ThinkRL: RLHF Training Framework for Reasoning Models",
         add_completion=True,
-        rich_markup_mode="rich",
+        # Plain text, as each command's own help is (UmbrellaHelpCommand): no Rich boxes.
+        rich_markup_mode=None,
+        # --Model in help, any case accepted when typed, as in every command.
+        cls=UmbrellaHelpGroup,
     )
 
     def _version_callback(value: bool):
@@ -216,10 +252,10 @@ if TYPER_AVAILABLE:
         """
         typer.echo(f"Error: `thinkrl {command}` is not implemented yet.", err=True)
         typer.echo(f"       Tracking issue: https://github.com/ellanorai/ThinkRL/issues/{issue}", err=True)
-        typer.echo("       Implemented today: `thinkrl grpo`, `thinkrl star`.", err=True)
+        typer.echo("       `thinkrl info` lists what is implemented.", err=True)
         raise typer.Exit(code=1)
 
-    @app.command()
+    @app.command(cls=UmbrellaHelpCommand)
     def train(
         config: Annotated[Path, Option("--config", "-c", help="Path to config YAML/JSON file")],
         overrides: Annotated[list[str] | None, Option("--override", "-o", help="Config overrides (key=value)")] = None,
@@ -274,7 +310,7 @@ if TYPER_AVAILABLE:
 
         _run_training(cfg, resume=resume)
 
-    @app.command()
+    @app.command(cls=UmbrellaHelpCommand)
     def generate(
         model: Annotated[str, Option("--model", "-m", help="Model name or path")],
         prompts: Annotated[Path, Option("--prompts", "-p", help="Path to prompts JSONL file")],
@@ -297,7 +333,7 @@ if TYPER_AVAILABLE:
 
         _not_implemented("generate", 65)
 
-    @app.command()
+    @app.command(cls=UmbrellaHelpCommand)
     def merge(
         base_model: Annotated[str, Option("--base-model", help="Base model name or path")],
         adapter: Annotated[Path, Option("--adapter", "-a", help="Path to LoRA adapter")],
@@ -305,6 +341,9 @@ if TYPER_AVAILABLE:
         push_to_hub: Annotated[
             str | None, Option("--push-to-hub", help="Push merged model to HuggingFace Hub")
         ] = None,
+        trust_remote_code: Annotated[
+            bool, Option("--trust-remote-code/--no-trust-remote-code", help="Allow executing custom model code")
+        ] = False,
     ):
         """
         Merge LoRA adapter weights into base model.
@@ -332,10 +371,10 @@ if TYPER_AVAILABLE:
             model = AutoModelForCausalLM.from_pretrained(
                 base_model,
                 device_map="auto",
-                trust_remote_code=True,
+                trust_remote_code=trust_remote_code,
                 torch_dtype="auto",
             )
-            tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
+            tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=trust_remote_code)
 
             # Load adapter
             typer.echo("Loading adapter...")
@@ -362,7 +401,7 @@ if TYPER_AVAILABLE:
             typer.echo(f"Error: {e}")
             raise typer.Exit(1) from e
 
-    @app.command()
+    @app.command(cls=UmbrellaHelpCommand)
     def info(
         config: Annotated[Path | None, Option("--config", "-c", help="Show config file info")] = None,
     ):
@@ -443,7 +482,7 @@ if TYPER_AVAILABLE:
     # TRL-style single-command training interfaces
     # =========================================================================
 
-    @app.command()
+    @app.command(cls=UmbrellaHelpCommand)
     def sft(
         model: Annotated[str, Option("--model", "-m", help="Model name or path")],
         dataset: Annotated[str, Option("--dataset", "-d", help="Dataset name or path")],
@@ -479,7 +518,9 @@ if TYPER_AVAILABLE:
             int, Option("--gradient-accumulation-steps", "--gas", help="Gradient accumulation steps")
         ] = 1,
         lora_r: Annotated[int | None, Option("--lora-r", help="LoRA rank (enables LoRA if set)")] = None,
-        bf16: Annotated[bool, Option("--bf16/--no-bf16", help="Use bfloat16 precision")] = True,
+        precision: Annotated[str | None, Option("--precision", help=PRECISION_HELP)] = None,
+        bf16: Annotated[bool | None, Option("--bf16/--no-bf16", hidden=True)] = None,
+        fp16: Annotated[bool | None, Option("--fp16/--no-fp16", hidden=True)] = None,
         packing: Annotated[bool, Option("--packing/--no-packing", help="Use sequence packing")] = False,
         deepspeed: Annotated[str | None, Option("--deepspeed", help="Path to DeepSpeed configuration file")] = None,
         resume: Annotated[
@@ -504,6 +545,8 @@ if TYPER_AVAILABLE:
             thinkrl sft --model meta-llama/Llama-3.1-8B --dataset tatsu-lab/alpaca --response-column output
             thinkrl sft -m meta-llama/Llama-3.2-1B -d imdb --epochs 1 --lora-r 8
         """
+        resolved_precision, use_bf16, use_fp16 = resolve_precision(precision=precision, bf16=bf16, fp16=fp16)
+
         typer.echo("=" * 60)
         typer.echo("ThinkRL Supervised Fine-Tuning (SFT)")
         typer.echo("=" * 60)
@@ -516,7 +559,7 @@ if TYPER_AVAILABLE:
         typer.echo(f"Batch size: {per_device_train_batch_size}")
         typer.echo(f"Gradient accumulation: {gradient_accumulation_steps}")
         typer.echo(f"LoRA rank: {lora_r if lora_r else 'Disabled'}")
-        typer.echo(f"BF16: {bf16}")
+        typer.echo(f"Precision: {resolved_precision}")
         typer.echo(f"Packing: {packing}")
         typer.echo(f"Resume: {resume if resume else 'no'}")
         typer.echo()
@@ -569,7 +612,8 @@ if TYPER_AVAILABLE:
         model_inst = get_model(
             model,
             model_type="actor",
-            bf16=bf16,
+            bf16=use_bf16,
+            fp16=use_fp16,
             lora_rank=lora_r if lora_r else 0,
             trust_remote_code=trust_remote_code,
             device_map={"": get_local_rank()} if torch.cuda.is_available() else None,
@@ -583,7 +627,8 @@ if TYPER_AVAILABLE:
                 per_device_train_batch_size=per_device_train_batch_size,
                 gradient_accumulation_steps=gradient_accumulation_steps,
                 max_seq_length=max_seq_length,
-                bf16=bf16,
+                bf16=use_bf16,
+                fp16=use_fp16,
                 packing=packing,
                 output_dir=output_dir,
                 deepspeed=deepspeed,
@@ -609,7 +654,7 @@ if TYPER_AVAILABLE:
             tokenizer.push_to_hub(push_to_hub)
             model_inst.push_to_hub(push_to_hub)
 
-    @app.command()
+    @app.command(cls=UmbrellaHelpCommand)
     def dpo(
         model: Annotated[str, Option("--model", "-m", help="Model name or path")],
         dataset: Annotated[str, Option("--dataset", "-d", help="Preference dataset name or path")],
@@ -637,7 +682,9 @@ if TYPER_AVAILABLE:
         per_device_train_batch_size: Annotated[int, Option("--batch-size", "-b", help="Per-device batch size")] = 4,
         loss_type: Annotated[str, Option("--loss-type", help="Loss type: sigmoid, hinge, ipo")] = "sigmoid",
         lora_r: Annotated[int | None, Option("--lora-r", help="LoRA rank (enables LoRA if set)")] = None,
-        bf16: Annotated[bool, Option("--bf16/--no-bf16", help="Use bfloat16 precision")] = True,
+        precision: Annotated[str | None, Option("--precision", help=PRECISION_HELP)] = None,
+        bf16: Annotated[bool | None, Option("--bf16/--no-bf16", hidden=True)] = None,
+        fp16: Annotated[bool | None, Option("--fp16/--no-fp16", hidden=True)] = None,
         trust_remote_code: Annotated[bool, Option("--trust-remote-code/--no-trust-remote-code")] = False,
         dry_run: Annotated[bool, Option("--dry-run", help="Initialize and validate, but do not train")] = False,
     ):
@@ -650,6 +697,8 @@ if TYPER_AVAILABLE:
             thinkrl dpo --model meta-llama/Llama-3.1-8B --dataset Anthropic/hh-rlhf
             thinkrl dpo -m meta-llama/Llama-3.2-1B -d argilla/dpo-mix-7k --beta 0.1 --lora-r 8
         """
+        resolved_precision, use_bf16, use_fp16 = resolve_precision(precision=precision, bf16=bf16, fp16=fp16)
+
         typer.echo("=" * 60)
         typer.echo("ThinkRL Direct Preference Optimization (DPO)")
         typer.echo("=" * 60)
@@ -662,7 +711,7 @@ if TYPER_AVAILABLE:
         typer.echo(f"Epochs: {num_train_epochs}")
         typer.echo(f"Batch size: {per_device_train_batch_size}")
         typer.echo(f"LoRA rank: {lora_r if lora_r else 'Disabled'}")
-        typer.echo(f"BF16: {bf16}")
+        typer.echo(f"Precision: {resolved_precision}")
         typer.echo()
 
         import copy
@@ -698,7 +747,8 @@ if TYPER_AVAILABLE:
         policy_model = get_model(
             model,
             model_type="actor",
-            bf16=bf16,
+            bf16=use_bf16,
+            fp16=use_fp16,
             lora_rank=lora_r or 0,
             trust_remote_code=trust_remote_code,
             device_map={"": get_local_rank()} if torch.cuda.is_available() else None,
@@ -709,7 +759,8 @@ if TYPER_AVAILABLE:
             ref_model_inst = get_model(
                 ref_model,
                 model_type="ref",
-                bf16=bf16,
+                bf16=use_bf16,
+                fp16=use_fp16,
                 trust_remote_code=trust_remote_code,
                 device_map={"": get_local_rank()} if torch.cuda.is_available() else None,
             )
@@ -728,6 +779,7 @@ if TYPER_AVAILABLE:
                 beta=beta,
                 loss_type=loss_type,
             ),
+            precision=resolved_precision,
         )
 
         trainer = DPOTrainer(
@@ -752,6 +804,7 @@ if TYPER_AVAILABLE:
 
     from thinkrl.cli.dapo import dapo as dapo_cmd
     from thinkrl.cli.dr_grpo import dr_grpo as dr_grpo_cmd
+    from thinkrl.cli.grpo import GRPOCommand
     from thinkrl.cli.grpo import grpo as grpo_cmd
     from thinkrl.cli.kto import kto_cmd
     from thinkrl.cli.ppo import ppo as ppo_cmd
@@ -759,16 +812,16 @@ if TYPER_AVAILABLE:
     from thinkrl.cli.star import star as star_cmd
     from thinkrl.cli.vapo import vapo as vapo_cmd
 
-    app.command(name="grpo")(grpo_cmd)
-    app.command(name="ppo")(ppo_cmd)
-    app.command(name="dapo")(dapo_cmd)
-    app.command(name="vapo")(vapo_cmd)
-    app.command(name="prime")(prime_cmd)
-    app.command(name="dr-grpo")(dr_grpo_cmd)
-    app.command(name="star")(star_cmd)
-    app.command(name="kto")(kto_cmd)
+    app.command(name="grpo", cls=GRPOCommand)(grpo_cmd)
+    app.command(name="ppo", cls=UmbrellaHelpCommand)(ppo_cmd)
+    app.command(name="dapo", cls=UmbrellaHelpCommand)(dapo_cmd)
+    app.command(name="vapo", cls=UmbrellaHelpCommand)(vapo_cmd)
+    app.command(name="prime", cls=UmbrellaHelpCommand)(prime_cmd)
+    app.command(name="dr-grpo", cls=UmbrellaHelpCommand)(dr_grpo_cmd)
+    app.command(name="star", cls=UmbrellaHelpCommand)(star_cmd)
+    app.command(name="kto", cls=UmbrellaHelpCommand)(kto_cmd)
 
-    @app.command()
+    @app.command(cls=UmbrellaHelpCommand)
     def reward(
         model: Annotated[str, Option("--model", "-m", help="Base model name or path")],
         dataset: Annotated[str, Option("--dataset", "-d", help="Preference dataset name or path")],
@@ -793,7 +846,9 @@ if TYPER_AVAILABLE:
             int, Option("--gradient-accumulation-steps", "--gas", help="Gradient accumulation steps")
         ] = 1,
         lora_r: Annotated[int | None, Option("--lora-r", help="LoRA rank (enables LoRA if set)")] = None,
-        bf16: Annotated[bool, Option("--bf16/--no-bf16", help="Use bfloat16 precision")] = True,
+        precision: Annotated[str | None, Option("--precision", help=PRECISION_HELP)] = None,
+        bf16: Annotated[bool | None, Option("--bf16/--no-bf16", hidden=True)] = None,
+        fp16: Annotated[bool | None, Option("--fp16/--no-fp16", hidden=True)] = None,
         trust_remote_code: Annotated[bool, Option("--trust-remote-code/--no-trust-remote-code")] = False,
         dry_run: Annotated[bool, Option("--dry-run", help="Initialize and validate, but do not train")] = False,
     ):
@@ -806,6 +861,8 @@ if TYPER_AVAILABLE:
         Example:
             thinkrl reward --model meta-llama/Llama-3.1-8B --dataset Anthropic/hh-rlhf
         """
+        resolved_precision, use_bf16, use_fp16 = resolve_precision(precision=precision, bf16=bf16, fp16=fp16)
+
         typer.echo("=" * 60)
         typer.echo("ThinkRL Reward Model Training")
         typer.echo("=" * 60)
@@ -816,7 +873,7 @@ if TYPER_AVAILABLE:
         typer.echo(f"Epochs: {num_train_epochs}")
         typer.echo(f"Batch size: {per_device_train_batch_size}")
         typer.echo(f"LoRA rank: {lora_r if lora_r else 'Disabled'}")
-        typer.echo(f"BF16: {bf16}")
+        typer.echo(f"Precision: {resolved_precision}")
         typer.echo()
 
         from transformers import AutoTokenizer
@@ -844,10 +901,12 @@ if TYPER_AVAILABLE:
         )
 
         typer.echo("Loading reward model...")
+        # Full-parameter FP16 training keeps master weights in FP32 for AMP + GradScaler.
         model_inst = get_model(
             model,
             model_type="reward",
-            bf16=bf16,
+            bf16=use_bf16,
+            fp16=use_fp16 if lora_r else False,
             lora_rank=lora_r or 0,
             trust_remote_code=trust_remote_code,
         )
@@ -863,6 +922,7 @@ if TYPER_AVAILABLE:
                 per_device_train_batch_size=per_device_train_batch_size,
                 gradient_accumulation_steps=gradient_accumulation_steps,
                 output_dir=str(output_dir),
+                precision=resolved_precision,
             ),
         )
 
@@ -875,7 +935,7 @@ if TYPER_AVAILABLE:
         trainer.save_model()
         typer.echo("Training complete.")
 
-    @app.command()
+    @app.command(cls=UmbrellaHelpCommand)
     def orpo(
         model: Annotated[str, Option("--model", "-m", help="Model name or path")],
         dataset: Annotated[str, Option("--dataset", "-d", help="Preference dataset name or path")],
@@ -913,68 +973,266 @@ if TYPER_AVAILABLE:
 
         _not_implemented("orpo", 76)
 
-    @app.command()
+    @app.command(cls=UmbrellaHelpCommand)
     def reinforce_pp(
-        model: Annotated[str, Option("--model", "-m", help="Model name or path")],
-        dataset: Annotated[str, Option("--dataset", "-d", help="Prompt dataset name or path")],
-        dataset_split: Annotated[str, Option("--dataset-split", help="Dataset split to load")] = "train",
-        dataset_config: Annotated[
-            str | None, Option("--dataset-config", help="Dataset config name (e.g., 'main' for gsm8k)")
-        ] = None,
-        prompt_column: Annotated[str, Option("--prompt-column", "-pc", help="Column name for prompts")] = "prompt",
-        source: Annotated[
-            str, Option("--source", "-s", help="Dataset source: 'hf' (HuggingFace), 'local', 'json', 'csv'")
-        ] = "hf",
-        ref_model: Annotated[
-            str | None, Option("--ref-model", "-r", help="Reference model name or path (required)")
-        ] = None,
-        output_dir: Annotated[Path, Option("--output-dir", "-o", help="Output directory")] = Path(
-            "./reinforce_pp_output"
-        ),
-        learning_rate: Annotated[float, Option("--learning-rate", "--lr", help="Learning rate")] = 1e-6,
-        mode: Annotated[str, Option("--mode", help="Mode: 'general' (k=1) or 'baseline' (k>1)")] = "baseline",
-        group_size: Annotated[int, Option("--group-size", "-g", help="Group size (for baseline mode)")] = 4,
-        entropy_coeff: Annotated[float, Option("--entropy-coeff", help="Entropy coefficient")] = 0.01,
-        kl_loss_coeff: Annotated[float, Option("--kl-coeff", help="KL loss coefficient (for baseline mode)")] = 0.1,
-        num_train_epochs: Annotated[
-            int, Option("--num-train-epochs", "--epochs", help="Number of training epochs")
-        ] = 1,
-        per_device_train_batch_size: Annotated[int, Option("--batch-size", "-b", help="Per-device batch size")] = 4,
-        lora_r: Annotated[int | None, Option("--lora-r", help="LoRA rank (enables LoRA if set)")] = None,
-        lora_init: Annotated[
-            str, Option("--lora-init", help="LoRA init type: 'default', 'garbage', 'pissa', 'pissa_niter_[n]'")
-        ] = "default",
-        grad_accum: Annotated[int, Option("--grad-accum", "-ga", help="Gradient accumulation steps")] = 1,
-        bf16: Annotated[bool, Option("--bf16/--no-bf16", help="Use bfloat16 precision")] = True,
-        fp16: Annotated[bool, Option("--fp16/--no-fp16", help="Use float16 precision")] = False,
-        use_flash_attention: Annotated[
-            bool, Option("--flash-attn/--no-flash-attn", help="Use Flash Attention 2")
-        ] = False,
+        # -- Core
+        model: Annotated[str, Option("--model", "-m", help="Model name or path", rich_help_panel=CORE_PANEL)],
+        dataset: Annotated[
+            str, Option("--dataset", "-d", help="Prompt dataset name or path", rich_help_panel=CORE_PANEL)
+        ],
         reward_fn: Annotated[
-            str | None, Option("--reward-fn", help="Path to reward function (module.py:func_name)")
+            str | None,
+            Option("--reward-fn", help="Path to reward function (module.py:func_name)", rich_help_panel=CORE_PANEL),
         ] = None,
-        deepspeed: Annotated[str | None, Option("--deepspeed", help="Path to DeepSpeed configuration file")] = None,
-        use_vllm: Annotated[bool, Option("--use-vllm", help="Use VLLM for generation")] = False,
-        vllm_group_port: Annotated[int, Option("--vllm-group-port", help="NCCL group port for VLLM sync")] = 51216,
+        remote_rm_url: Annotated[
+            str | None, Option("--remote-rm-url", help=REMOTE_RM_HELP, rich_help_panel=CORE_PANEL)
+        ] = None,
+        # -- Model
+        ref_model: Annotated[
+            str | None,
+            Option("--ref-model", "-r", help="Reference model name or path (required)", rich_help_panel=MODEL_PANEL),
+        ] = None,
+        precision: Annotated[
+            str | None, Option("--precision", help=PRECISION_HELP, rich_help_panel=MODEL_PANEL)
+        ] = None,
+        bf16: Annotated[bool | None, Option("--bf16/--no-bf16", hidden=True)] = None,
+        fp16: Annotated[bool | None, Option("--fp16/--no-fp16", hidden=True)] = None,
+        trust_remote_code: Annotated[
+            bool,
+            Option(
+                "--trust-remote-code/--no-trust-remote-code",
+                help="Allow executing custom model code",
+                rich_help_panel=MODEL_PANEL,
+            ),
+        ] = False,
+        # -- Data
+        source: Annotated[
+            str,
+            Option(
+                "--source",
+                "-s",
+                help="Dataset source: 'hf' (HuggingFace), 'local', 'json', 'csv'",
+                rich_help_panel=DATA_PANEL,
+            ),
+        ] = "hf",
+        dataset_config: Annotated[
+            str | None,
+            Option("--dataset-config", help="Dataset config name (e.g., 'main' for gsm8k)", rich_help_panel=DATA_PANEL),
+        ] = None,
+        dataset_split: Annotated[
+            str, Option("--dataset-split", help="Dataset split to load", rich_help_panel=DATA_PANEL)
+        ] = "train",
+        prompt_column: Annotated[
+            str, Option("--prompt-column", "-pc", help="Column name for prompts", rich_help_panel=DATA_PANEL)
+        ] = "prompt",
+        target_column: Annotated[
+            str, Option("--target-column", help="Column name for target answers", rich_help_panel=DATA_PANEL)
+        ] = "answer",
+        max_samples: Annotated[
+            int | None,
+            Option("--max-samples", help="Maximum number of samples to load from dataset", rich_help_panel=DATA_PANEL),
+        ] = None,
+        max_length: Annotated[
+            int, Option("--max-length", help="Maximum sequence length", rich_help_panel=DATA_PANEL)
+        ] = 512,
+        system_prompt: Annotated[
+            str | None, Option("--system-prompt", help=SYSTEM_PROMPT_HELP, rich_help_panel=DATA_PANEL)
+        ] = None,
+        chat_template: Annotated[
+            bool,
+            Option(
+                "--chat-template/--no-chat-template",
+                help="Render prompts with the tokenizer's chat template (instruct models).",
+                rich_help_panel=DATA_PANEL,
+            ),
+        ] = True,
+        seed: Annotated[
+            int, Option("--seed", help="Random seed for reproducibility", rich_help_panel=DATA_PANEL)
+        ] = 42,
+        # -- REINFORCE++
+        mode: Annotated[
+            str,
+            Option("--mode", help="Mode: 'general' (k=1) or 'baseline' (k>1)", rich_help_panel=REINFORCE_PP_PANEL),
+        ] = "baseline",
+        group_size: Annotated[
+            int,
+            Option("--group-size", "-g", help="Group size (for baseline mode)", rich_help_panel=REINFORCE_PP_PANEL),
+        ] = 4,
+        clip_epsilon: Annotated[
+            float,
+            Option("--clip-epsilon", "--clip-range", help="PPO clipping range", rich_help_panel=REINFORCE_PP_PANEL),
+        ] = 0.2,
+        entropy_coeff: Annotated[
+            float, Option("--entropy-coeff", help="Entropy coefficient", rich_help_panel=REINFORCE_PP_PANEL)
+        ] = 0.01,
+        kl_loss_coeff: Annotated[
+            float,
+            Option(
+                "--kl-coeff",
+                help="KL coefficient (beta in general mode, k2 loss weight in baseline mode)",
+                rich_help_panel=REINFORCE_PP_PANEL,
+            ),
+        ] = 0.1,
+        updates_per_rollout: Annotated[
+            int,
+            Option(
+                "--updates-per-rollout",
+                help="Optimisation passes over each batch of rollouts",
+                rich_help_panel=REINFORCE_PP_PANEL,
+            ),
+        ] = 1,
+        num_train_epochs: Annotated[
+            int,
+            Option(
+                "--num-train-epochs",
+                "--epochs",
+                help="Passes over the prompt dataset",
+                rich_help_panel=REINFORCE_PP_PANEL,
+            ),
+        ] = 1,
+        max_steps: Annotated[
+            int | None,
+            Option(
+                "--max-steps",
+                help="Stop after N training steps (overrides --epochs)",
+                rich_help_panel=REINFORCE_PP_PANEL,
+            ),
+        ] = None,
+        # -- Generation
+        max_new_tokens: Annotated[
+            int, Option("--max-new-tokens", help="Generation budget per completion", rich_help_panel=GENERATION_PANEL)
+        ] = 256,
+        # -- Optimization
+        learning_rate: Annotated[
+            float, Option("--learning-rate", "--lr", help="Learning rate", rich_help_panel=OPTIMIZATION_PANEL)
+        ] = 1e-6,
+        per_device_train_batch_size: Annotated[
+            int, Option("--batch-size", "-b", help="Per-device batch size", rich_help_panel=OPTIMIZATION_PANEL)
+        ] = 4,
+        grad_accum: Annotated[
+            int,
+            Option("--grad-accum", "-ga", help="Gradient accumulation steps", rich_help_panel=OPTIMIZATION_PANEL),
+        ] = 1,
+        # -- Memory
+        lora_r: Annotated[
+            int | None, Option("--lora-r", help="LoRA rank (enables LoRA if set)", rich_help_panel=MEMORY_PANEL)
+        ] = None,
+        lora_alpha: Annotated[
+            int, Option("--lora-alpha", help="LoRA alpha scaling", rich_help_panel=MEMORY_PANEL)
+        ] = 16,
+        lora_init: Annotated[
+            str, Option("--lora-init", help=LORA_INIT_HELP, rich_help_panel=MEMORY_PANEL)
+        ] = "default",
+        load_in_4bit: Annotated[
+            bool,
+            Option(
+                "--load-in-4bit/--no-load-in-4bit",
+                help="Load policy model in 4-bit (QLoRA)",
+                rich_help_panel=MEMORY_PANEL,
+            ),
+        ] = False,
+        use_flash_attention: Annotated[
+            bool, Option("--flash-attn/--no-flash-attn", help="Use Flash Attention 2", rich_help_panel=MEMORY_PANEL)
+        ] = False,
         gradient_checkpointing: Annotated[
             bool,
             Option(
                 "--gradient-checkpointing/--no-gradient-checkpointing",
                 help="Enable gradient checkpointing to save memory",
+                rich_help_panel=MEMORY_PANEL,
             ),
         ] = False,
+        deepspeed: Annotated[
+            str | None,
+            Option("--deepspeed", help="Path to DeepSpeed configuration file", rich_help_panel=MEMORY_PANEL),
+        ] = None,
+        # -- vLLM
+        use_vllm: Annotated[
+            bool, Option("--use-vllm/--no-use-vllm", help="Use vLLM for generation", rich_help_panel=VLLM_PANEL)
+        ] = False,
+        vllm_url: Annotated[
+            str,
+            Option(
+                "--vllm-url",
+                help="Address of the vLLM worker started with 'thinkrl-vllm-worker'",
+                rich_help_panel=VLLM_PANEL,
+            ),
+        ] = "http://localhost:8000",
+        vllm_group_port: Annotated[
+            int, Option("--vllm-group-port", help="NCCL group port for VLLM sync", rich_help_panel=VLLM_PANEL)
+        ] = 51216,
+        vllm_sync_world_size: Annotated[
+            int,
+            Option(
+                "--vllm-sync-world-size",
+                help="Processes participating in the vLLM weight sync",
+                rich_help_panel=VLLM_PANEL,
+            ),
+        ] = 2,
+        # -- Logging
         logging_backend: Annotated[
-            str, Option("--logging-backend", help="Logging backend: 'tensorboard', 'wandb', or 'none'")
+            str,
+            Option(
+                "--logging-backend",
+                help="Logging backend: 'tensorboard', 'wandb', or 'none'",
+                rich_help_panel=LOGGING_PANEL,
+            ),
         ] = "tensorboard",
         wandb_project: Annotated[
-            str, Option("--wandb-project", help="WandB project name (if using wandb)")
+            str, Option("--wandb-project", help="WandB project name (if using wandb)", rich_help_panel=LOGGING_PANEL)
         ] = "thinkrl-reinforce-pp",
-        max_length: Annotated[int, Option("--max-length", help="Maximum sequence length")] = 512,
-        max_samples: Annotated[
-            int | None, Option("--max-samples", help="Maximum number of samples to load from dataset")
+        inspect_every: Annotated[
+            int,
+            Option(
+                "--inspect-every",
+                help="Print sample prompts, completions and rewards every N steps",
+                rich_help_panel=LOGGING_PANEL,
+            ),
+        ] = 0,
+        # -- Checkpointing
+        output_dir: Annotated[
+            Path, Option("--output-dir", "-o", help="Output directory", rich_help_panel=CHECKPOINTING_PANEL)
+        ] = Path("./reinforce_pp_output"),
+        save_every: Annotated[
+            int,
+            Option(
+                "--save-every",
+                help="Write a checkpoint to OUTPUT_DIR/checkpoints every N steps (0: final only)",
+                rich_help_panel=CHECKPOINTING_PANEL,
+            ),
+        ] = 0,
+        max_checkpoints: Annotated[
+            int,
+            Option(
+                "--max-checkpoints",
+                help="Checkpoints kept before the oldest rotates out",
+                rich_help_panel=CHECKPOINTING_PANEL,
+            ),
+        ] = 5,
+        # -- Evaluation
+        eval_split: Annotated[
+            str | None,
+            Option(
+                "--eval-split",
+                help="Held-out split of the same dataset, scored with the same reward",
+                rich_help_panel=EVALUATION_PANEL,
+            ),
         ] = None,
-        target_column: Annotated[str, Option("--target-column", help="Column name for target answers")] = "answer",
-        dry_run: Annotated[bool, Option("--dry-run", help="Initialize and validate, but do not train")] = False,
+        eval_every: Annotated[
+            int, Option("--eval-every", help="Evaluate on --eval-split every N steps", rich_help_panel=EVALUATION_PANEL)
+        ] = 0,
+        eval_max_samples: Annotated[
+            int | None,
+            Option(
+                "--eval-max-samples",
+                help="Maximum number of held-out samples to evaluate",
+                rich_help_panel=EVALUATION_PANEL,
+            ),
+        ] = None,
+        # -- Misc
+        dry_run: Annotated[
+            bool, Option("--dry-run", help="Initialize and validate, but do not train", rich_help_panel=MISC_PANEL)
+        ] = False,
     ):
         """
         REINFORCE++ Policy Optimization.
@@ -983,11 +1241,57 @@ if TYPER_AVAILABLE:
         Can run in 'general' mode (standard PPO-like reward) or 'baseline' mode (group relative).
 
         Example:
-            thinkrl reinforce_pp --model meta-llama/Llama-3.1-8B --dataset math_dataset --mode baseline --group-size 4
+            thinkrl reinforce-pp \\
+                --model Qwen/Qwen2.5-0.5B-Instruct --dataset openai/gsm8k --reward-fn examples/rewards/reward_config.py:reward_fn \\
+                --ref-model Qwen/Qwen2.5-0.5B-Instruct \\
+                --dataset-config main --prompt-column question \\
+                --mode baseline --group-size 4
         """
         typer.echo("=" * 60)
         typer.echo("ThinkRL REINFORCE++")
         typer.echo("=" * 60)
+
+        if mode not in ("baseline", "general"):
+            typer.echo(f"Error: --mode={mode!r} must be 'baseline' or 'general'.", err=True)
+            raise typer.Exit(1)
+
+        known_backends = ("tensorboard", "wandb", "none")
+        if logging_backend not in known_backends:
+            typer.echo(f"Error: --logging-backend={logging_backend!r} is not one of {known_backends}.", err=True)
+            raise typer.Exit(1)
+
+        if updates_per_rollout < 1:
+            typer.echo(f"Error: --updates-per-rollout must be at least 1, got {updates_per_rollout}.", err=True)
+            raise typer.Exit(1)
+
+        if max_steps is not None and max_steps < 1:
+            typer.echo(f"Error: --max-steps must be at least 1, got {max_steps}.", err=True)
+            raise typer.Exit(1)
+
+        if eval_every > 0 and not eval_split:
+            typer.echo("Error: --eval-every needs --eval-split to say what to evaluate on.", err=True)
+            raise typer.Exit(1)
+        if eval_split and eval_every <= 0:
+            typer.echo("Error: --eval-split needs --eval-every N to say how often to evaluate.", err=True)
+            raise typer.Exit(1)
+
+        # The fallback here was a reward equal to the completion's character length, and it
+        # took (prompts, completions) only, so any dataset with a target column made the
+        # trainer's targets= keyword crash it on the first step.
+        require_one_reward_source(reward_fn=reward_fn, remote_rm_url=remote_rm_url)
+
+        if not ref_model:
+            # Checked after the policy model had loaded, and raised as typer.Exit(message),
+            # which only exited non-zero because click passes the message to sys.exit.
+            typer.echo("Error: a reference model is required (`--ref-model`).", err=True)
+            raise typer.Exit(1)
+
+        resolved_precision, use_bf16, use_fp16 = resolve_precision(precision=precision, bf16=bf16, fp16=fp16)
+
+        from thinkrl.utils import set_seed
+
+        set_seed(seed)
+        system_prompt = resolve_system_prompt(system_prompt)
         typer.echo(f"Model: {model}")
         typer.echo(f"Ref Model: {ref_model}")
         typer.echo(f"Dataset: {dataset}")
@@ -997,31 +1301,28 @@ if TYPER_AVAILABLE:
         typer.echo(f"Mode: {mode}")
         typer.echo(f"Group Size: {group_size}")
         typer.echo(f"Learning rate: {learning_rate}")
-        typer.echo(f"LoRA Rank: {lora_r}")
-        typer.echo(f"LoRA Init: {lora_init}")
+        typer.echo(f"Clip Epsilon: {clip_epsilon}")
+        typer.echo(f"LoRA Rank: {lora_r} (alpha={lora_alpha}, init={lora_init})" if lora_r else "LoRA: Disabled")
         typer.echo(f"Entropy Coeff: {entropy_coeff}")
         typer.echo(f"KL Coeff: {kl_loss_coeff}")
-        typer.echo(f"Epochs: {num_train_epochs}")
-        typer.echo(f"Batch size: {per_device_train_batch_size}")
-        typer.echo(f"BF16 Enabled: {bf16}")
-        typer.echo(f"FP16 Enabled: {fp16}")
+        typer.echo(f"Epochs: {num_train_epochs}" + (f" (capped at {max_steps} steps)" if max_steps else ""))
+        typer.echo(f"Updates per rollout: {updates_per_rollout}")
+        typer.echo(f"Max new tokens: {max_new_tokens}")
+        typer.echo(f"Batch size: {per_device_train_batch_size} (grad_accum={grad_accum})")
+        typer.echo(f"Precision: {resolved_precision}")
         typer.echo(f"VLLM Enabled: {use_vllm}")
         typer.echo(f"Logging Backend: {logging_backend}")
         typer.echo(f"Max Length: {max_length}")
         typer.echo(f"Max Samples: {max_samples if max_samples else 'All'}")
+        typer.echo(f"System Prompt: {system_prompt}")
         typer.echo()
 
-        # Handle precision overlap: if fp16 is requested, disable bf16
-        if fp16 and bf16:
-            bf16 = False
-            typer.echo("Note: Both BF16 and FP16 requested. Prioritizing FP16 (BF16 disabled).")
+        # Load reward before models so a typo in --reward-fn fails immediately.
+        reward_func_callable = build_reward(reward_fn, remote_rm_url)
 
         # Custom imports inside command to avoid circular deps / startup costs
-        import importlib.util
-        import sys
-
         import torch
-        from transformers import AutoTokenizer
+        from transformers import AutoTokenizer, GenerationConfig
 
         from thinkrl.algorithms.reinforce_pp import REINFORCEPPConfig
         from thinkrl.data.datasets import RLHFDataset
@@ -1041,10 +1342,12 @@ if TYPER_AVAILABLE:
         policy_model = get_model(
             model,
             model_type="actor",
-            bf16=bf16,
-            fp16=fp16,
-            trust_remote_code=True,
+            bf16=use_bf16,
+            fp16=use_fp16,
+            load_in_4bit=load_in_4bit,
+            trust_remote_code=trust_remote_code,
             lora_rank=lora_r if lora_r else 0,
+            lora_alpha=lora_alpha,
             lora_init_type=lora_init,
             use_flash_attention=use_flash_attention,
             device_map={"": local_rank} if torch.cuda.is_available() else None,
@@ -1053,21 +1356,17 @@ if TYPER_AVAILABLE:
             policy_model.gradient_checkpointing_enable()
             typer.echo("Gradient checkpointing enabled for policy model.")
 
-        if ref_model:
-            ref_model_inst = get_model(
-                ref_model,
-                model_type="ref",
-                bf16=bf16,
-                fp16=fp16,
-                trust_remote_code=True,
-                lora_init_type=lora_init,
-                use_flash_attention=use_flash_attention,
-                device_map={"": local_rank} if torch.cuda.is_available() else None,
-            )
-        else:
-            raise typer.Exit("Reference model is required (`--ref-model`)")
+        ref_model_inst = get_model(
+            ref_model,
+            model_type="ref",
+            bf16=use_bf16,
+            fp16=use_fp16,
+            trust_remote_code=trust_remote_code,
+            use_flash_attention=use_flash_attention,
+            device_map={"": local_rank} if torch.cuda.is_available() else None,
+        )
 
-        tokenizer = AutoTokenizer.from_pretrained(model, padding_side="left")
+        tokenizer = AutoTokenizer.from_pretrained(model, padding_side="left", trust_remote_code=trust_remote_code)
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
 
@@ -1083,53 +1382,66 @@ if TYPER_AVAILABLE:
             max_samples=max_samples,
             target_column=target_column,
             dataset_config=dataset_config,
+            system_prompt=system_prompt,
+            apply_chat_template=chat_template,
         )
 
-        # 3. Load Reward Function
-        if reward_fn:
-            if ":" in reward_fn:
-                module_path, func_name = reward_fn.split(":")
-            else:
-                module_path, func_name = reward_fn, "reward_fn"
+        eval_dataset = None
+        if eval_split:
+            typer.echo(f"Loading held-out split: {eval_split}")
+            eval_dataset = RLHFDataset(
+                dataset_name_or_path=dataset,
+                tokenizer=tokenizer,
+                split=eval_split,
+                prompt_column=prompt_column,
+                source=source,
+                max_length=max_length,
+                max_samples=eval_max_samples,
+                target_column=target_column,
+                dataset_config=dataset_config,
+                system_prompt=system_prompt,
+                apply_chat_template=chat_template,
+            )
 
-            try:
-                spec = importlib.util.spec_from_file_location("reward_module", module_path)
-                reward_module = importlib.util.module_from_spec(spec)
-                sys.modules["reward_module"] = reward_module
-                spec.loader.exec_module(reward_module)
-                reward_func_callable = getattr(reward_module, func_name)
-                typer.echo(f"Loaded reward function '{func_name}' from {module_path}")
-            except Exception as e:
-                typer.echo(f"Error loading reward function: {e}")
-                raise typer.Exit(1) from e
-        else:
-            typer.echo("Warning: No reward function provided. Using dummy len-based reward.")
-
-            def reward_func_callable(prompts, completions):
-                return torch.tensor([float(len(c)) for c in completions])
-
-        # 4. Config & Trainer
+        # 3. Logging, Config & Trainer
+        metric_logger = None
+        wandb_started = False
+        run_hparams = {
+            "model": model,
+            "dataset": dataset,
+            "mode": mode,
+            "learning_rate": learning_rate,
+            "batch_size": per_device_train_batch_size,
+            "grad_accum": grad_accum,
+            "lora_r": lora_r,
+            "epochs": num_train_epochs,
+            "updates_per_rollout": updates_per_rollout,
+            "group_size": group_size,
+            "max_new_tokens": max_new_tokens,
+            "precision": resolved_precision,
+        }
         if logging_backend == "wandb" and local_rank == 0:
             try:
                 import wandb
 
-                wandb.init(
-                    project=wandb_project,
-                    config={
-                        "model": model,
-                        "dataset": dataset,
-                        "mode": mode,
-                        "learning_rate": learning_rate,
-                        "batch_size": per_device_train_batch_size,
-                        "grad_accum": grad_accum,
-                        "lora_r": lora_r,
-                        "epochs": num_train_epochs,
-                    },
-                )
+                wandb.init(project=wandb_project, config=run_hparams)
+                wandb_started = True
                 typer.echo(f"W&B initialized: project={wandb_project}")
             except ImportError:
                 typer.echo("Error: wandb not installed. Run 'pip install wandb'.")
+        elif logging_backend == "tensorboard" and local_rank == 0:
+            try:
+                from thinkrl.logging.tensorboard import TensorBoardLogger
 
+                metric_logger = TensorBoardLogger(log_dir=f"{output_dir}/tensorboard")
+                metric_logger.log_hyperparams(run_hparams)
+                typer.echo(f"TensorBoard logging to {output_dir}/tensorboard")
+            except ImportError:
+                typer.echo("Warning: tensorboard not installed, metrics will not be logged. pip install tensorboard")
+
+        num_return_sequences = group_size if mode == "baseline" else 1
+        pad_id = tokenizer.pad_token_id if isinstance(tokenizer.pad_token_id, int) else None
+        eos_id = tokenizer.eos_token_id if isinstance(tokenizer.eos_token_id, (int, list)) else None
         trainer = ReinforcePPTrainer(
             model=policy_model,
             ref_model=ref_model_inst,
@@ -1141,42 +1453,79 @@ if TYPER_AVAILABLE:
                 batch_size=per_device_train_batch_size,
                 mode=mode,
                 group_size=group_size,
+                clip_epsilon=clip_epsilon,
                 entropy_coeff=entropy_coeff,
+                beta=kl_loss_coeff,
                 kl_loss_coeff=kl_loss_coeff,
-                n_epochs=num_train_epochs,
+                n_epochs=updates_per_rollout,
                 deepspeed=deepspeed,
                 gradient_accumulation_steps=grad_accum,
             ),
-            n_epochs=num_train_epochs,
-            output_dir=output_dir,
+            generation_config=GenerationConfig(
+                max_new_tokens=max_new_tokens,
+                do_sample=True,
+                temperature=1.0,
+                pad_token_id=pad_id,
+                eos_token_id=eos_id,
+                num_return_sequences=num_return_sequences,
+            ),
             vllm_group_port=vllm_group_port,
+            vllm_url=vllm_url,
+            vllm_sync_world_size=vllm_sync_world_size,
             use_vllm=use_vllm,
+            precision=resolved_precision,
         )
 
         if dry_run:
-            typer.echo("Dry run: exiting before training.")
-            raise typer.Exit(0)
-
-        # 5. Train
-        typer.echo("Starting training...")
-        # Calculate steps from epochs
-        per_device_train_batch_size = int(per_device_train_batch_size)
-        dataset_len = int(len(train_dataset))
-        steps_per_epoch = dataset_len // per_device_train_batch_size
-        total_steps = steps_per_epoch * num_train_epochs
-        trainer.train(steps=total_steps, batch_size=per_device_train_batch_size)
-
-        # Finish W&B run
-        if logging_backend == "wandb" and local_rank == 0:
-            try:
+            if metric_logger is not None:
+                metric_logger.finish()
+            if wandb_started:
                 import wandb
 
                 if wandb.run is not None:
                     wandb.finish()
-            except ImportError:
-                typer.echo("Warning: wandb not installed; unable to finish W&B run cleanly.")
+            typer.echo("Dry run: exiting before training.")
+            raise typer.Exit(0)
 
-        # 6. Save
+        # 4. Train
+        typer.echo("Starting training...")
+        per_device_train_batch_size = int(per_device_train_batch_size)
+        dataset_len = int(len(train_dataset))
+        total_steps = (
+            max_steps if max_steps is not None else (dataset_len // per_device_train_batch_size) * num_train_epochs
+        )
+        if total_steps == 0:
+            # Fewer prompts than one batch used to train for zero steps, save the untouched
+            # model and report success.
+            typer.echo(
+                f"Error: {dataset_len} prompts at batch size {per_device_train_batch_size} "
+                f"for {num_train_epochs} epoch(s) gives 0 training steps.",
+                err=True,
+            )
+            raise typer.Exit(1)
+        try:
+            trainer.train(
+                steps=total_steps,
+                batch_size=per_device_train_batch_size,
+                inspect_every=inspect_every,
+                checkpoint_dir=str(output_dir / "checkpoints") if save_every > 0 else None,
+                save_every=save_every,
+                max_checkpoints=max_checkpoints,
+                eval_dataset=eval_dataset,
+                eval_every=eval_every,
+                eval_max_new_tokens=max_new_tokens,
+                metric_logger=metric_logger,
+            )
+        finally:
+            if metric_logger is not None:
+                metric_logger.finish()
+            if wandb_started:
+                import wandb
+
+                if wandb.run is not None:
+                    wandb.finish()
+
+        # 5. Save
         if output_dir and local_rank == 0:
             output_dir.mkdir(parents=True, exist_ok=True)
             policy_model.save_pretrained(output_dir)

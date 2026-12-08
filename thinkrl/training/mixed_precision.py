@@ -103,13 +103,18 @@ class MixedPrecisionTrainer:
 
         self.precision = precision
         self.max_grad_norm = max_grad_norm
-        self.device = device
+        self.device = torch.device(device).type if isinstance(device, (str, torch.device)) else "cuda"
+        self._init_scale = init_scale
+        self._growth_factor = growth_factor
+        self._backoff_factor = backoff_factor
+        self._growth_interval = growth_interval
 
-        # Initialize loss scaler for FP16
+        # Initialize loss scaler for FP16 on CUDA
         self.scaler = None
         self._grads_unscaled = False  # Track if gradients have been unscaled
-        if precision == PrecisionType.FP16 and torch.cuda.is_available():
-            self.scaler = torch.cuda.amp.GradScaler(
+        if precision == PrecisionType.FP16 and self.device != "cpu" and torch.cuda.is_available():
+            self.scaler = torch.amp.GradScaler(
+                "cuda",
                 init_scale=init_scale,
                 growth_factor=growth_factor,
                 backoff_factor=backoff_factor,
@@ -168,6 +173,22 @@ class MixedPrecisionTrainer:
         else:
             return torch.float32
 
+    def set_device(self, device: str | torch.device) -> None:
+        """Update target device (e.g. when the algorithm is moved via `.to(device)`)."""
+        self.device = torch.device(device).type
+        if self.precision == PrecisionType.FP16 and self.device != "cpu" and torch.cuda.is_available():
+            if self.scaler is None:
+                self.scaler = torch.amp.GradScaler(
+                    "cuda",
+                    init_scale=self._init_scale,
+                    growth_factor=self._growth_factor,
+                    backoff_factor=self._backoff_factor,
+                    growth_interval=self._growth_interval,
+                )
+        else:
+            self.scaler = None
+            self._grads_unscaled = False
+
     @contextmanager
     def autocast(self) -> Generator[None, None, None]:
         """
@@ -182,7 +203,7 @@ class MixedPrecisionTrainer:
             yield
             return
 
-        device_type = "cuda" if torch.cuda.is_available() else "cpu"
+        device_type = "cuda" if (self.device != "cpu" and torch.cuda.is_available()) else "cpu"
 
         with torch.autocast(device_type=device_type, dtype=self._autocast_dtype):
             yield
@@ -232,7 +253,7 @@ class MixedPrecisionTrainer:
         Returns:
             Total gradient norm before clipping, or None if no clipping
         """
-        if self.max_grad_norm is None:
+        if self.max_grad_norm is None or self.max_grad_norm <= 0:
             return None
 
         # For FP16, unscale first if not already done
@@ -261,7 +282,7 @@ class MixedPrecisionTrainer:
             model: Model (for gradient clipping)
         """
         # Clip gradients if needed
-        if model is not None and self.max_grad_norm is not None:
+        if model is not None and self.max_grad_norm is not None and self.max_grad_norm > 0:
             self.clip_gradients(model, optimizer)
 
         if self.scaler is not None:
@@ -272,6 +293,38 @@ class MixedPrecisionTrainer:
         else:
             # BF16 or FP32 - direct step
             optimizer.step()
+
+    def step_optimizers(
+        self,
+        pairs: list[tuple[torch.optim.Optimizer, nn.Module | None]],
+        max_grad_norm: float | None = None,
+    ) -> list[float | None]:
+        """Unscale, optionally clip, and step one or more (optimizer, model) pairs with a single scaler update."""
+        clip_norm = self.max_grad_norm if max_grad_norm is None else max_grad_norm
+        norms: list[float | None] = []
+
+        if self.scaler is not None:
+            for opt, model in pairs:
+                self.scaler.unscale_(opt)
+                if model is not None and clip_norm is not None and clip_norm > 0:
+                    gn = torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm)
+                    norms.append(gn.item() if isinstance(gn, torch.Tensor) else float(gn))
+                else:
+                    norms.append(None)
+            for opt, _ in pairs:
+                self.scaler.step(opt)
+            self.scaler.update()
+            self._grads_unscaled = False
+        else:
+            for opt, model in pairs:
+                if model is not None and clip_norm is not None and clip_norm > 0:
+                    gn = torch.nn.utils.clip_grad_norm_(model.parameters(), clip_norm)
+                    norms.append(gn.item() if isinstance(gn, torch.Tensor) else float(gn))
+                else:
+                    norms.append(None)
+                opt.step()
+
+        return norms
 
     def zero_grad(self, optimizer: torch.optim.Optimizer, set_to_none: bool = True) -> None:
         """Zero gradients."""

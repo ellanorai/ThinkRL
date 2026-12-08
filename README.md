@@ -203,15 +203,22 @@ trainer.train()
 
 ```bash
 # GRPO is the training loop that is implemented end to end today.
+# A reference model and a reward function are required; see docs/grpo.md.
 thinkrl grpo \
-    --model HuggingFaceTB/SmolLM2-135M \
-    --dataset gsm8k \
-    --steps 1000
+    --model HuggingFaceTB/SmolLM2-135M-Instruct \
+    --ref-model HuggingFaceTB/SmolLM2-135M-Instruct \
+    --dataset openai/gsm8k --dataset-config main \
+    --prompt-column question --target-column answer \
+    --group-size 8 --batch-size 2 \
+    --system-prompt math \
+    --reward-fn examples/rewards/reward_config.py:reward_fn
 ```
 
 > The generic `--algo` entry point does not exist yet: `thinkrl.cli.train_rl` is not a
-> module, and the `train`, `sft`, `dpo` and `ppo` subcommands are stubs. GRPO and STaR are
-> the two implemented CLIs.
+> module. `thinkrl train --config` drives GRPO only, and `generate` and `orpo` are stubs
+> that exit with an error. The RL commands are `grpo`, `reinforce-pp`, `ppo`, `dapo`,
+> `vapo`, `prime`, `dr-grpo`, `kto` and `star`; each needs a reward (`--reward-fn` or
+> `--remote-rm-url`, or `--reward-model` for `ppo` and `vapo`).
 
 ---
 
@@ -291,7 +298,8 @@ thinkrl grpo ... --reward-fn my_reward.py:reward_fn
 ```
 
 The bundled `UniversalReward` covers math, code and `<think>`/`<answer>` structure
-checking; see `my_reward.py` in the repository root for a ready-made configuration.
+checking; `examples/rewards/reward_config.py` is a ready-made configuration (pair it with
+`--system-prompt math`, which asks for that format).
 
 ### LoRA Merging
 ```bash

@@ -9,6 +9,8 @@ Author: EllanorAI
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch.nn as nn
 from torch.optim import Optimizer
 
@@ -37,12 +39,15 @@ class PRIMETrainer(GRPOTrainer):
         config: PRIMEConfig | None = None,
         optimizer: Optimizer | None = None,
         learning_rate: float | None = None,
+        precision: str = "fp32",
         **kwargs,
     ):
         # PRIMEConfig has no learning_rate field of its own (only prm_learning_rate,
         # for the Implicit PRM); the policy's own learning_rate is BaseRLHFAlgorithm's,
         # so it has to be forwarded as a kwarg rather than read off config.
-        algo_kwargs = {} if learning_rate is None else {"learning_rate": learning_rate}
+        algo_kwargs: dict[str, Any] = {"precision": precision}
+        if learning_rate is not None:
+            algo_kwargs["learning_rate"] = learning_rate
         algorithm = PRIMEAlgorithm(
             policy_model=model,
             ref_model=ref_model,

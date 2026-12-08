@@ -907,6 +907,10 @@ class GRPOLoss(nn.Module):
     """
     Group Relative Policy Optimization (GRPO) loss.
     J = E[ min(r*A, clip(r)*A) - beta * D_KL ]
+
+    The expectation is a token-level mean over every position in ``action_mask``, across
+    the whole batch. DeepSeekMath's Equation 19 instead averages within each completion
+    and then across the group; the two agree only when all completions have equal length.
     """
 
     def __init__(

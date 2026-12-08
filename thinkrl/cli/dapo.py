@@ -12,6 +12,15 @@ try:
 except ImportError:
     sys.exit("Error: typer is required for CLI. Install with: pip install typer")
 
+from thinkrl.cli.options import PRECISION_HELP, UmbrellaHelpCommand, resolve_precision
+from thinkrl.cli.rewards import (
+    REMOTE_RM_HELP,
+    REWARD_FN_HELP,
+    TARGET_COLUMN_HELP,
+    build_reward,
+    require_one_reward_source,
+)
+
 
 app = typer.Typer(
     name="dapo",
@@ -21,7 +30,7 @@ app = typer.Typer(
 )
 
 
-@app.command(name="dapo")
+@app.command(name="dapo", cls=UmbrellaHelpCommand)
 def dapo(
     model: Annotated[str, Option("--model", "-m", help="Policy model name or path")],
     dataset: Annotated[str, Option("--dataset", "-d", help="Prompt dataset name or path")],
@@ -40,16 +49,26 @@ def dapo(
     epsilon_low: Annotated[float, Option("--epsilon-low", help="Lower clip range")] = 0.2,
     epsilon_high: Annotated[float, Option("--epsilon-high", help="Upper clip range (Clip-Higher)")] = 0.28,
     group_size: Annotated[int, Option("--group-size", "-g", help="Completions sampled per prompt")] = 16,
-    num_train_epochs: Annotated[int, Option("--num-train-epochs", "--epochs", help="DAPO epochs per rollout")] = 1,
+    num_train_epochs: Annotated[
+        int, Option("--num-train-epochs", "--epochs", help="Passes over the prompt dataset")
+    ] = 1,
+    updates_per_rollout: Annotated[
+        int, Option("--updates-per-rollout", help="DAPO epochs per rollout")
+    ] = 1,
     per_device_train_batch_size: Annotated[int, Option("--batch-size", "-b", help="Prompts per rollout")] = 4,
     max_new_tokens: Annotated[int, Option("--max-new-tokens", help="Generation budget per prompt")] = 256,
-    bf16: Annotated[bool, Option("--bf16/--no-bf16", help="Use bfloat16 precision")] = True,
+    precision: Annotated[str | None, Option("--precision", help=PRECISION_HELP)] = None,
+    bf16: Annotated[bool | None, Option("--bf16/--no-bf16", hidden=True)] = None,
+    fp16: Annotated[bool | None, Option("--fp16/--no-fp16", hidden=True)] = None,
     trust_remote_code: Annotated[
         bool, Option("--trust-remote-code/--no-trust-remote-code", help="Allow executing custom model code")
     ] = False,
     max_length: Annotated[int, Option("--max-length", help="Maximum prompt length")] = 512,
     max_samples: Annotated[int | None, Option("--max-samples", help="Maximum number of samples to load")] = None,
     seed: Annotated[int, Option("--seed", help="Random seed for reproducibility")] = 42,
+    reward_fn: Annotated[str | None, Option("--reward-fn", help=REWARD_FN_HELP)] = None,
+    remote_rm_url: Annotated[str | None, Option("--remote-rm-url", help=REMOTE_RM_HELP)] = None,
+    target_column: Annotated[str, Option("--target-column", help=TARGET_COLUMN_HELP)] = "answer",
     dry_run: Annotated[bool, Option("--dry-run", help="Initialize and validate, but do not train")] = False,
 ):
     """
@@ -61,6 +80,16 @@ def dapo(
     Example:
         thinkrl dapo --model gpt2 --dataset Anthropic/hh-rlhf --group-size 16
     """
+    if kl_coeff > 0 and not ref_model:
+        typer.echo("Error: --kl-coeff > 0 requires a reference model (`--ref-model`).", err=True)
+        raise typer.Exit(code=1)
+
+    # A reward is required. This used to fall back to a placeholder (the completion's
+    # length, or a length threshold), which trains the model to write more while the run
+    # looks configured.
+    require_one_reward_source(reward_fn=reward_fn, remote_rm_url=remote_rm_url)
+    resolved_precision, use_bf16, use_fp16 = resolve_precision(precision=precision, bf16=bf16, fp16=fp16)
+
     typer.echo("=" * 60)
     typer.echo("ThinkRL Decoupled Clip and Dynamic Sampling Policy Optimization (DAPO)")
     typer.echo("=" * 60)
@@ -71,14 +100,12 @@ def dapo(
     typer.echo(f"Learning rate: {learning_rate}")
     typer.echo(f"Clip range: [{epsilon_low}, {epsilon_high}]")
     typer.echo(f"Group size: {group_size}")
-    typer.echo(f"Epochs per rollout: {num_train_epochs}")
+    typer.echo(f"Epochs: {num_train_epochs} (updates/rollout={updates_per_rollout})")
     typer.echo(f"Batch size: {per_device_train_batch_size}")
-    typer.echo(f"BF16: {bf16}")
+    typer.echo(f"Precision: {resolved_precision}")
     typer.echo()
 
-    if kl_coeff > 0 and not ref_model:
-        typer.echo("Error: --kl-coeff > 0 requires a reference model (`--ref-model`).", err=True)
-        raise typer.Exit(code=1)
+    reward_callable = build_reward(reward_fn, remote_rm_url)
 
     from thinkrl.utils import set_seed
 
@@ -90,18 +117,37 @@ def dapo(
     from thinkrl.data.datasets import RLHFDataset
     from thinkrl.models.loader import get_model
     from thinkrl.training.dapo_trainer import DAPOTrainer
+    from thinkrl.utils.distributed_util import get_local_rank, init_distributed
+
+    init_distributed()
+    local_rank = get_local_rank()
+    device_map = {"": local_rank} if torch.cuda.is_available() else None
 
     typer.echo("Loading models...")
     policy_model = get_model(
-        model, model_type="actor", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False
+        model,
+        model_type="actor",
+        bf16=use_bf16,
+        fp16=use_fp16,
+        trust_remote_code=trust_remote_code,
+        use_flash_attention=False,
+        device_map=device_map,
     )
     ref_model_inst = (
-        get_model(ref_model, model_type="ref", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False)
+        get_model(
+            ref_model,
+            model_type="ref",
+            bf16=use_bf16,
+            fp16=use_fp16,
+            trust_remote_code=trust_remote_code,
+            use_flash_attention=False,
+            device_map=device_map,
+        )
         if ref_model
         else None
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(model, padding_side="left")
+    tokenizer = AutoTokenizer.from_pretrained(model, padding_side="left", trust_remote_code=trust_remote_code)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -115,26 +161,22 @@ def dapo(
         max_length=max_length,
         max_samples=max_samples,
         dataset_config=dataset_config,
+        target_column=target_column,
     )
-
-    typer.echo("Warning: No reward model support yet for dapo. Using dummy len-based reward.")
-
-    def reward_fn(prompts: list[str], completions: list[str], **_kwargs) -> torch.Tensor:
-        return torch.tensor([float(len(c)) for c in completions])
 
     trainer = DAPOTrainer(
         model=policy_model,
         ref_model=ref_model_inst,
         tokenizer=tokenizer,
         dataset=train_dataset,
-        reward_fn=reward_fn,
+        reward_fn=reward_callable,
         config=DAPOConfig(
             learning_rate=learning_rate,
             beta=kl_coeff,
             epsilon_low=epsilon_low,
             epsilon_high=epsilon_high,
             group_size=group_size,
-            n_epochs=num_train_epochs,
+            n_epochs=updates_per_rollout,
         ),
         generation_config=GenerationConfig(
             max_new_tokens=max_new_tokens,
@@ -144,6 +186,7 @@ def dapo(
             eos_token_id=tokenizer.eos_token_id,
             num_return_sequences=group_size,
         ),
+        precision=resolved_precision,
     )
 
     if dry_run:
@@ -152,7 +195,7 @@ def dapo(
 
     typer.echo("Starting training loop...")
     dataset_len = len(train_dataset)
-    total_steps = dataset_len // max(1, per_device_train_batch_size)
+    total_steps = num_train_epochs * dataset_len // max(1, per_device_train_batch_size)
     if total_steps == 0:
         typer.echo(
             f"Error: {dataset_len} prompts at batch size {per_device_train_batch_size} gives 0 training steps.",
@@ -163,12 +206,13 @@ def dapo(
 
     typer.echo("Training complete.")
 
-    from thinkrl.models.actor import Actor
+    if local_rank == 0:
+        from thinkrl.models.actor import Actor
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    cast(Actor, policy_model).save_pretrained(str(output_dir))
-    tokenizer.save_pretrained(output_dir)
-    typer.echo(f"Model saved to {output_dir}")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        cast(Actor, policy_model).save_pretrained(str(output_dir))
+        tokenizer.save_pretrained(output_dir)
+        typer.echo(f"Model saved to {output_dir}")
 
 
 def main():

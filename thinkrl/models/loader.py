@@ -85,6 +85,16 @@ def _load_from_hf(
         **kwargs,
     }
 
+    # Full-parameter FP16 training uses AMP (FP32 master weights + float16 autocast + GradScaler);
+    # loading trainable weights directly as float16 makes AdamW underflow eps=1e-8 to 0 and NaN.
+    # Frozen ref models and LoRA base weights (where only FP32 LoRA adapters train) safely use float16.
+    if fp16 and not bf16 and lora_rank == 0 and model_type in ("actor", "critic"):
+        logger.info(
+            "FP16 mixed precision: loading trainable %s weights in float32 (master weights for AMP).",
+            model_type,
+        )
+        common_kwargs["fp16"] = False
+
     if model_type == "actor":
         from .actor import Actor
 

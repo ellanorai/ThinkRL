@@ -134,6 +134,10 @@ class Actor(nn.Module):
                 load_kwargs["torch_dtype"] = torch.bfloat16
             elif fp16:
                 load_kwargs["torch_dtype"] = torch.float16
+            else:
+                # Explicit float32 prevents checkpoints that declare float16 in config.json
+                # (e.g. facebook/opt-125m) from loading in float16 when FP32 was requested.
+                load_kwargs["torch_dtype"] = torch.float32
 
             if device_map is not None:
                 load_kwargs["device_map"] = device_map

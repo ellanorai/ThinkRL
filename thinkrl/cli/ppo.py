@@ -12,6 +12,15 @@ try:
 except ImportError:
     sys.exit("Error: typer is required for CLI. Install with: pip install typer")
 
+from thinkrl.cli.options import PRECISION_HELP, UmbrellaHelpCommand, resolve_precision
+from thinkrl.cli.rewards import (
+    REMOTE_RM_HELP,
+    REWARD_FN_HELP,
+    TARGET_COLUMN_HELP,
+    build_reward,
+    require_one_reward_source,
+)
+
 
 app = typer.Typer(
     name="ppo",
@@ -21,7 +30,7 @@ app = typer.Typer(
 )
 
 
-@app.command(name="ppo")
+@app.command(name="ppo", cls=UmbrellaHelpCommand)
 def ppo(
     model: Annotated[str, Option("--model", "-m", help="Policy model name or path")],
     dataset: Annotated[str, Option("--dataset", "-d", help="Prompt dataset name or path")],
@@ -46,16 +55,26 @@ def ppo(
     rollouts_per_prompt: Annotated[
         int, Option("--rollouts-per-prompt", "-g", help="Completions sampled per prompt")
     ] = 1,
-    num_train_epochs: Annotated[int, Option("--num-train-epochs", "--epochs", help="PPO epochs per rollout")] = 4,
+    num_train_epochs: Annotated[
+        int, Option("--num-train-epochs", "--epochs", help="Passes over the prompt dataset")
+    ] = 1,
+    updates_per_rollout: Annotated[
+        int, Option("--updates-per-rollout", help="PPO epochs per rollout")
+    ] = 4,
     per_device_train_batch_size: Annotated[int, Option("--batch-size", "-b", help="PPO mini-batch size")] = 64,
     max_new_tokens: Annotated[int, Option("--max-new-tokens", help="Generation budget per prompt")] = 256,
-    bf16: Annotated[bool, Option("--bf16/--no-bf16", help="Use bfloat16 precision")] = True,
+    precision: Annotated[str | None, Option("--precision", help=PRECISION_HELP)] = None,
+    bf16: Annotated[bool | None, Option("--bf16/--no-bf16", hidden=True)] = None,
+    fp16: Annotated[bool | None, Option("--fp16/--no-fp16", hidden=True)] = None,
     trust_remote_code: Annotated[
         bool, Option("--trust-remote-code/--no-trust-remote-code", help="Allow executing custom model code")
     ] = False,
     max_length: Annotated[int, Option("--max-length", help="Maximum prompt length")] = 512,
     max_samples: Annotated[int | None, Option("--max-samples", help="Maximum number of samples to load")] = None,
     seed: Annotated[int, Option("--seed", help="Random seed for reproducibility")] = 42,
+    reward_fn: Annotated[str | None, Option("--reward-fn", help=REWARD_FN_HELP)] = None,
+    remote_rm_url: Annotated[str | None, Option("--remote-rm-url", help=REMOTE_RM_HELP)] = None,
+    target_column: Annotated[str, Option("--target-column", help=TARGET_COLUMN_HELP)] = "answer",
     dry_run: Annotated[bool, Option("--dry-run", help="Initialize and validate, but do not train")] = False,
 ):
     """
@@ -66,21 +85,29 @@ def ppo(
     Example:
         thinkrl ppo --model gpt2 --dataset Anthropic/hh-rlhf --reward-model OpenAssistant/reward-model-deberta-v3-large-v2
     """
+    # A reward is required. This used to fall back to a placeholder (the completion's
+    # length, or a length threshold), which trains the model to write more while the run
+    # looks configured.
+    require_one_reward_source(reward_fn=reward_fn, remote_rm_url=remote_rm_url, reward_model=reward_model)
+    resolved_precision, use_bf16, use_fp16 = resolve_precision(precision=precision, bf16=bf16, fp16=fp16)
+
     typer.echo("=" * 60)
     typer.echo("ThinkRL Proximal Policy Optimization (PPO)")
     typer.echo("=" * 60)
     typer.echo(f"Model: {model}")
-    typer.echo(f"Reward Model: {reward_model if reward_model else 'none (dummy len-based reward)'}")
+    typer.echo(f"Reward: {reward_model or reward_fn or remote_rm_url}")
     typer.echo(f"Value Model: {value_model if value_model else f'critic head over {model}'}")
     typer.echo(f"Dataset: {dataset}")
     typer.echo(f"Output: {output_dir}")
     typer.echo(f"Learning rate: {learning_rate}")
     typer.echo(f"Clip range: {policy_clip}")
     typer.echo(f"Rollouts per prompt: {rollouts_per_prompt}")
-    typer.echo(f"Epochs per rollout: {num_train_epochs}")
+    typer.echo(f"Epochs: {num_train_epochs} (updates/rollout={updates_per_rollout})")
     typer.echo(f"Batch size: {per_device_train_batch_size}")
-    typer.echo(f"BF16: {bf16}")
+    typer.echo(f"Precision: {resolved_precision}")
     typer.echo()
+
+    reward_callable = None if reward_model else build_reward(reward_fn, remote_rm_url)
 
     from thinkrl.utils import set_seed
 
@@ -92,20 +119,33 @@ def ppo(
     from thinkrl.data.datasets import RLHFDataset
     from thinkrl.models.loader import get_model
     from thinkrl.training.ppo_trainer import PPOTrainer
+    from thinkrl.utils.distributed_util import get_local_rank, init_distributed
+
+    init_distributed()
+    local_rank = get_local_rank()
+    device_map = {"": local_rank} if torch.cuda.is_available() else None
 
     typer.echo("Loading models...")
     policy_model = get_model(
-        model, model_type="actor", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False
+        model,
+        model_type="actor",
+        bf16=use_bf16,
+        fp16=use_fp16,
+        trust_remote_code=trust_remote_code,
+        use_flash_attention=False,
+        device_map=device_map,
     )
     value_model_inst = get_model(
         value_model or model,
         model_type="critic",
-        bf16=bf16,
+        bf16=use_bf16,
+        fp16=use_fp16,
         trust_remote_code=trust_remote_code,
         use_flash_attention=False,
+        device_map=device_map,
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(model, padding_side="left")
+    tokenizer = AutoTokenizer.from_pretrained(model, padding_side="left", trust_remote_code=trust_remote_code)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -119,39 +159,43 @@ def ppo(
         max_length=max_length,
         max_samples=max_samples,
         dataset_config=dataset_config,
+        target_column=target_column,
     )
 
     if reward_model:
-        reward_model_inst = get_model(reward_model, model_type="reward", bf16=bf16, trust_remote_code=trust_remote_code)
+        reward_model_inst = get_model(
+            reward_model,
+            model_type="reward",
+            bf16=use_bf16,
+            fp16=use_fp16,
+            trust_remote_code=trust_remote_code,
+            device_map=device_map,
+        )
         reward_tokenizer = AutoTokenizer.from_pretrained(reward_model, trust_remote_code=trust_remote_code)
         if reward_tokenizer.pad_token is None:
             reward_tokenizer.pad_token = reward_tokenizer.eos_token
+        rm_device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+        reward_model_inst.to(rm_device)
 
         @torch.no_grad()
-        def reward_fn(prompts: list[str], completions: list[str], **_kwargs) -> torch.Tensor:
+        def reward_callable(prompts: list[str], completions: list[str], **_kwargs) -> torch.Tensor:
             reward_model_inst.eval()
             texts = [p + c for p, c in zip(prompts, completions, strict=True)]
-            encoded = reward_tokenizer(texts, return_tensors="pt", padding=True, truncation=True, max_length=max_length)
+            encoded = reward_tokenizer(texts, return_tensors="pt", padding=True, truncation=True, max_length=max_length).to(rm_device)
             return reward_model_inst(**encoded)
-
-    else:
-        typer.echo("Warning: No --reward-model provided. Using dummy len-based reward.")
-
-        def reward_fn(prompts: list[str], completions: list[str], **_kwargs) -> torch.Tensor:
-            return torch.tensor([float(len(c)) for c in completions])
 
     trainer = PPOTrainer(
         model=policy_model,
         value_model=value_model_inst,
         tokenizer=tokenizer,
         dataset=train_dataset,
-        reward_fn=reward_fn,
+        reward_fn=reward_callable,
         config=PPOConfig(
             learning_rate=learning_rate,
             value_lr=value_lr,
             policy_clip=policy_clip,
             value_clip=value_clip,
-            n_epochs=num_train_epochs,
+            n_epochs=updates_per_rollout,
             batch_size=per_device_train_batch_size,
         ),
         generation_config=GenerationConfig(
@@ -162,6 +206,7 @@ def ppo(
             eos_token_id=tokenizer.eos_token_id,
             num_return_sequences=rollouts_per_prompt,
         ),
+        precision=resolved_precision,
     )
 
     if dry_run:
@@ -170,7 +215,8 @@ def ppo(
 
     typer.echo("Starting training loop...")
     dataset_len = len(train_dataset)
-    total_steps = dataset_len // max(1, per_device_train_batch_size // max(1, rollouts_per_prompt))
+    prompts_per_step = max(1, per_device_train_batch_size // max(1, rollouts_per_prompt))
+    total_steps = num_train_epochs * dataset_len // prompts_per_step
     if total_steps == 0:
         typer.echo(
             f"Error: {dataset_len} prompts at batch size {per_device_train_batch_size} "
@@ -178,16 +224,17 @@ def ppo(
             err=True,
         )
         raise typer.Exit(code=1)
-    trainer.train(steps=total_steps, batch_size=max(1, per_device_train_batch_size // max(1, rollouts_per_prompt)))
+    trainer.train(steps=total_steps, batch_size=prompts_per_step)
 
     typer.echo("Training complete.")
 
-    from thinkrl.models.actor import Actor
+    if local_rank == 0:
+        from thinkrl.models.actor import Actor
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    cast(Actor, policy_model).save_pretrained(str(output_dir))
-    tokenizer.save_pretrained(output_dir)
-    typer.echo(f"Model saved to {output_dir}")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        cast(Actor, policy_model).save_pretrained(str(output_dir))
+        tokenizer.save_pretrained(output_dir)
+        typer.echo(f"Model saved to {output_dir}")
 
 
 def main():

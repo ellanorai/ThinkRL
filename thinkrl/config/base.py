@@ -169,6 +169,10 @@ class DataConfig:
     response_column: str = "response"
     chosen_column: str = "chosen"
     rejected_column: str = "rejected"
+    target_column: str = "answer"  # passed to the reward function as `targets`
+
+    # Reward: path/to/module.py:func_name, the form --reward-fn takes. Required to train.
+    reward_fn: str | None = None
 
     # Chat template
     chat_template: str | None = None

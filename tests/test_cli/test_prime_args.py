@@ -40,31 +40,31 @@ def mock_tokenizer():
         yield mock
 
 
-def test_prime_reaches_the_trainer(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
-    result = runner.invoke(app, BASE)
+def test_prime_reaches_the_trainer(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer, reward_args):
+    result = runner.invoke(app, [*BASE, *reward_args, *reward_args])
 
     assert result.exit_code == 0, result.output
     mock_trainer.assert_called_once()
     mock_trainer.return_value.train.assert_called_once()
 
 
-def test_prime_loads_only_the_policy_without_ref_or_prm_models(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
-    runner.invoke(app, BASE)
+def test_prime_loads_only_the_policy_without_ref_or_prm_models(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer, reward_args):
+    runner.invoke(app, [*BASE, *reward_args, *reward_args])
 
     model_types = [kwargs["model_type"] for _, kwargs in mock_get_model.call_args_list]
     assert model_types == ["actor"]
 
 
-def test_prime_ref_and_prm_flags_load_their_own_models(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
-    runner.invoke(app, [*BASE, "--ref-model", "some/ref", "--prm-model", "some/prm"])
+def test_prime_ref_and_prm_flags_load_their_own_models(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer, reward_args):
+    runner.invoke(app, [*BASE, *reward_args, "--ref-model", "some/ref", "--prm-model", "some/prm"])
 
     model_types = [kwargs["model_type"] for _, kwargs in mock_get_model.call_args_list]
     assert model_types.count("actor") == 1
     assert model_types.count("ref") == 2
 
 
-def test_prime_beta_and_clip_epsilon_reach_the_config(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
-    runner.invoke(app, [*BASE, "--beta", "0.1", "--clip-epsilon", "0.3"])
+def test_prime_beta_and_clip_epsilon_reach_the_config(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer, reward_args):
+    runner.invoke(app, [*BASE, *reward_args, "--beta", "0.1", "--clip-epsilon", "0.3"])
 
     _, kwargs = mock_trainer.call_args
     assert kwargs["config"].beta == 0.1
@@ -73,16 +73,16 @@ def test_prime_beta_and_clip_epsilon_reach_the_config(mock_trainer, mock_get_mod
 
 def test_prime_num_generations_per_prompt_reaches_generation_config(
     mock_trainer, mock_get_model, mock_dataset, mock_tokenizer
-):
-    runner.invoke(app, [*BASE, "--num-generations-per-prompt", "4"])
+, reward_args):
+    runner.invoke(app, [*BASE, *reward_args, "--num-generations-per-prompt", "4"])
 
     _, kwargs = mock_trainer.call_args
     assert kwargs["generation_config"].num_return_sequences == 4
     assert kwargs["config"].num_generations_per_prompt == 4
 
 
-def test_prime_dry_run_does_not_train(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
-    result = runner.invoke(app, [*BASE, "--dry-run"])
+def test_prime_dry_run_does_not_train(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer, reward_args):
+    result = runner.invoke(app, [*BASE, *reward_args, "--dry-run"])
 
     assert result.exit_code == 0, result.output
     mock_trainer.return_value.train.assert_not_called()

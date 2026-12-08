@@ -184,36 +184,35 @@ class PRIMEAlgorithm(BaseRLHFAlgorithm):
 
         # Forward pass on PRM
         self.prm_model.train()
-        prm_outputs = self.prm_model(input_ids=input_ids, attention_mask=attention_mask)
-        prm_log_probs = self.get_log_probs(prm_outputs, input_ids)  # [B, L]
+        with self.mp.autocast():
+            prm_outputs = self.prm_model(input_ids=input_ids, attention_mask=attention_mask)
+            prm_log_probs = self.get_log_probs(prm_outputs, input_ids)  # [B, L]
 
-        # Forward pass on Ref (Frozen)
-        with torch.no_grad():
-            ref_outputs = self.ref_model(input_ids=input_ids, attention_mask=attention_mask)
-            ref_log_probs = self.get_log_probs(ref_outputs, input_ids)  # [B, L]
+            # Forward pass on Ref (Frozen)
+            with torch.no_grad():
+                ref_outputs = self.ref_model(input_ids=input_ids, attention_mask=attention_mask)
+                ref_log_probs = self.get_log_probs(ref_outputs, input_ids)  # [B, L]
 
-        # Completion Mask (ignore prompt)
-        # Assuming labels have -100 for prompt, or we construct mask dynamically
-        if "labels" in batch:
-            action_mask = (batch["labels"] != -100).float()
-        else:
-            # Fallback: Treat all non-padding as action (risky if prompt not masked)
-            action_mask = attention_mask.float()
+            # Completion Mask (ignore prompt)
+            # Assuming labels have -100 for prompt, or we construct mask dynamically
+            if "labels" in batch:
+                action_mask = (batch["labels"] != -100).float()
+            else:
+                # Fallback: Treat all non-padding as action (risky if prompt not masked)
+                action_mask = attention_mask.float()
 
-        # Compute PRIMELoss
-        loss, metrics = self.prime_loss_fn(
-            log_probs=prm_log_probs,
-            ref_log_probs=ref_log_probs,
-            outcome_labels=outcome_labels,
-            action_mask=action_mask,
-        )
+            # Compute PRIMELoss
+            loss, metrics = self.prime_loss_fn(
+                log_probs=prm_log_probs,
+                ref_log_probs=ref_log_probs,
+                outcome_labels=outcome_labels,
+                action_mask=action_mask,
+            )
 
         # Optimization Step
         self.prm_optimizer.zero_grad()
-        loss.backward()
-        # Optional: Clip grad norm for PRM
-        nn.utils.clip_grad_norm_(self.prm_model.parameters(), 1.0)
-        self.prm_optimizer.step()
+        self.mp.backward(loss)
+        self.mp.step_optimizers([(self.prm_optimizer, self.prm_model)], max_grad_norm=1.0)
 
         return {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in metrics.items()}
 
@@ -342,21 +341,16 @@ class PRIMEAlgorithm(BaseRLHFAlgorithm):
         for _ in range(self.config.n_epochs):
             self.optimizer.zero_grad()
 
-            # Forward Policy
-            outputs = self.policy_model(input_ids=input_ids, attention_mask=attention_mask)
-            log_probs = self.get_log_probs(outputs, input_ids)
+            # Forward Policy & PPO Loss
+            with self.mp.autocast():
+                outputs = self.policy_model(input_ids=input_ids, attention_mask=attention_mask)
+                log_probs = self.get_log_probs(outputs, input_ids)
+                loss, pol_metrics = self.policy_loss_fn(
+                    log_probs=log_probs, old_log_probs=old_log_probs, advantages=advantages, action_mask=action_mask
+                )
 
-            # PPO Loss
-            loss, pol_metrics = self.policy_loss_fn(
-                log_probs=log_probs, old_log_probs=old_log_probs, advantages=advantages, action_mask=action_mask
-            )
-
-            loss.backward()
-
-            if self.config.clip_grad_norm > 0:
-                nn.utils.clip_grad_norm_(self.policy_model.parameters(), self.config.clip_grad_norm)
-
-            self.optimizer.step()
+            self.mp.backward(loss)
+            self.mp.step_optimizers([(self.optimizer, self.policy_model)], max_grad_norm=self.config.clip_grad_norm)
             policy_metrics_list.append({k: v.item() for k, v in pol_metrics.items()})
 
         # Average policy metrics

@@ -34,6 +34,7 @@ class DrGRPOTrainer(GRPOTrainer):
         ref_model: nn.Module | None = None,
         config: DrGRPOConfig | None = None,
         optimizer: Optimizer | None = None,
+        precision: str = "fp32",
         **kwargs,
     ):
         algorithm = DrGRPOAlgorithm(
@@ -41,5 +42,6 @@ class DrGRPOTrainer(GRPOTrainer):
             ref_model=ref_model,
             optimizer=optimizer,
             config=config or DrGRPOConfig(),
+            precision=precision,
         )
         super().__init__(algorithm=algorithm, **kwargs)

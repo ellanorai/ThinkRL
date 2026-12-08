@@ -25,7 +25,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.optim import Optimizer
 
-from thinkrl.training.mixed_precision import check_optimizable_dtype
+from thinkrl.training.mixed_precision import MixedPrecisionTrainer, check_optimizable_dtype
 from thinkrl.utils.logging import get_logger
 from thinkrl.utils.metrics import (
     MetricsTracker,
@@ -95,6 +95,8 @@ class BaseRLHFAlgorithm(ABC):
         vllm_url: str = "http://localhost:8000",
         vllm_bridge_port: int = 51216,
         tokenizer: Any | None = None,
+        precision: str = "fp32",
+        skip_dtype_check: bool = False,
         **kwargs,
     ):
         """
@@ -134,10 +136,19 @@ class BaseRLHFAlgorithm(ABC):
             # An Adam-family optimizer cannot update float16 weights in place: eps
             # underflows to zero and the first step produces nan while the loss still
             # looks finite. Fail here rather than after the damage.
-            check_optimizable_dtype(policy_model)
+            if not skip_dtype_check:
+                check_optimizable_dtype(policy_model)
             self.optimizer = torch.optim.AdamW(policy_model.parameters(), lr=learning_rate)
         else:
             self.optimizer = optimizer
+
+        # Mixed precision (no-op in fp32; autocast + GradScaler in fp16; autocast in bf16)
+        self.precision = precision
+        self.mp = MixedPrecisionTrainer(
+            precision=precision,
+            max_grad_norm=clip_grad_norm if clip_grad_norm and clip_grad_norm > 0 else None,
+            device="cuda" if torch.cuda.is_available() else "cpu",
+        )
 
         # Distributed training
         self.is_distributed = dist.is_available() and dist.is_initialized()
@@ -175,6 +186,7 @@ class BaseRLHFAlgorithm(ABC):
         self.policy_model.to(device)
         if self.ref_model is not None:
             self.ref_model.to(device)
+        self.mp.set_device(device)
         return self
 
     @abstractmethod

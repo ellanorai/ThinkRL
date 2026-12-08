@@ -102,5 +102,26 @@ def test_resume_is_rejected_rather_than_silently_ignored(tmp_path):
     assert "resume" in (result.stdout + (result.stderr or "")).lower()
 
 
+def test_missing_reward_fn_is_rejected_before_loading_a_model(tmp_path):
+    """The schema had nowhere to name a reward, so training ran on the completion's length."""
+    from unittest.mock import patch
+
+    with patch("thinkrl.models.loader.get_model") as get_model:
+        result = runner.invoke(app, ["train", "--config", _write(tmp_path, _config_dict())])
+
+    assert result.exit_code != 0
+    assert "data.reward_fn" in result.stdout + (result.stderr or "")
+    get_model.assert_not_called()
+
+
+def test_reward_fn_and_target_column_survive_parsing():
+    data = _config_dict()
+    data["data"].update(reward_fn="rewards.py:score", target_column="solution")
+    config = ThinkRLConfig.from_dict(data)
+
+    assert config.data.reward_fn == "rewards.py:score"
+    assert config.data.target_column == "solution"
+
+
 def test_supported_set_is_not_empty():
     assert TRAINABLE_FROM_CONFIG

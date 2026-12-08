@@ -148,3 +148,26 @@ def test_star_args_staR_params(mock_star_deps):
     assert config.step_scaling_factor == 1.5
     assert config.warmup_steps == 50
     assert config.base_training_steps == 100
+
+
+def _star_model_kwargs(deps):
+    return [kw for _, kw in deps["get_model"].call_args_list]
+
+
+def test_star_does_not_run_remote_code_unless_asked(mock_star_deps):
+    """trust_remote_code was hardcoded to True: a model repo's code ran without opting in."""
+    base = ["star", "--model", "gpt2", "--dataset", "fake_dataset"]
+    runner.invoke(app, base)
+    assert _star_model_kwargs(mock_star_deps) and all(kw["trust_remote_code"] is False for kw in _star_model_kwargs(mock_star_deps))
+
+    mock_star_deps["get_model"].reset_mock()
+    runner.invoke(app, [*base, "--trust-remote-code"])
+    assert all(kw["trust_remote_code"] is True for kw in _star_model_kwargs(mock_star_deps))
+
+
+@pytest.mark.parametrize("flag", ["--no-flash-attn", "--no-flash-attention"])
+def test_star_flash_attn_flag_matches_the_other_commands(flag, mock_star_deps):
+    """--flash-attn/--no-flash-attn, as grpo and reinforce-pp spell it; the old name still works."""
+    runner.invoke(app, ["star", "--model", "gpt2", "--dataset", "fake_dataset", flag])
+
+    assert all(kw["use_flash_attention"] is False for kw in _star_model_kwargs(mock_star_deps))

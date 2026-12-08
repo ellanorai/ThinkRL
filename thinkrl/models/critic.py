@@ -121,6 +121,8 @@ class Critic(nn.Module):
                 load_kwargs["torch_dtype"] = torch.bfloat16
             elif fp16:
                 load_kwargs["torch_dtype"] = torch.float16
+            else:
+                load_kwargs["torch_dtype"] = torch.float32
 
             if device_map is not None:
                 load_kwargs["device_map"] = device_map

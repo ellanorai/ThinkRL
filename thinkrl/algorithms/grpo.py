@@ -136,9 +136,14 @@ class GRPOAlgorithm(BaseRLHFAlgorithm):
 
     def compute_loss(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """
-        Compute GRPO Loss (Equation 19).
+        Compute the GRPO loss: Equation 19's clipped surrogate and KL penalty, per token.
 
-        J_GRPO = E [ 1/G Sum_i ( min(ratio * A, clip(ratio) * A) - beta * D_KL ) ]
+        J = mean over completion tokens of ( min(ratio * A, clip(ratio) * A) - beta * D_KL )
+
+        Aggregation differs from the paper. Equation 19 averages each completion's tokens
+        (1/|o_i|) and then the group (1/G); this averages every completion token in the
+        batch at once (see GRPOLoss), as DAPO does, so a long completion carries weight in
+        proportion to its length rather than the same weight as a short one.
 
         Args:
             batch: Dict containing:
@@ -240,24 +245,22 @@ class GRPOAlgorithm(BaseRLHFAlgorithm):
         self.policy_model.train()
         self.optimizer.zero_grad()
 
-        loss_dict = self.compute_loss(batch)
-        loss = loss_dict["loss"]
+        with self.mp.autocast():
+            loss_dict = self.compute_loss(batch)
+            loss = loss_dict["loss"]
 
-        loss.backward()
-
-        grad_norm = nn.utils.clip_grad_norm_(
-            self.policy_model.parameters(),
-            self.config.clip_grad_norm,
+        self.mp.backward(loss)
+        (grad_norm,) = self.mp.step_optimizers(
+            [(self.optimizer, self.policy_model)],
+            max_grad_norm=self.config.clip_grad_norm,
         )
-
-        self.optimizer.step()
 
         if self.use_vllm and self.vllm_client:
             self.sync_vllm_weights()
 
         # Return scalars
         metrics = {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()}
-        metrics["grad_norm"] = grad_norm.item()
+        metrics["grad_norm"] = grad_norm if grad_norm is not None else 0.0
 
         return metrics
 

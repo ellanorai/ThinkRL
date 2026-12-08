@@ -62,12 +62,43 @@ def test_passing_both_an_algorithm_and_a_model_is_refused():
         GRPOTrainer(model=_TinyPolicy(), algorithm=algorithm, tokenizer=None, dataset=None, reward_fn=None)
 
 
+class _StubTokenizer:
+    pad_token_id = 0
+    eos_token_id = 1
+
+
 def test_group_size_is_read_from_whichever_config_is_in_play():
     """A non-GRPO algorithm may not define group_size at all, and the old line read
     self.config.group_size unconditionally."""
-    source = inspect.getsource(GRPOTrainer.__init__)
+    from thinkrl.algorithms.ppo import create_ppo
 
-    assert 'getattr(source_config, "group_size", None)' in source
+    trainer = GRPOTrainer(algorithm=create_ppo(policy_model=_TinyPolicy()), tokenizer=_StubTokenizer(), device="cpu")
+
+    assert trainer.generation_config.num_return_sequences >= 1
+
+
+def test_group_size_passed_as_a_keyword_drives_generation():
+    """GRPOTrainer(..., group_size=4) built a GRPO algorithm grouping by 4 while generation
+    still sampled the default 64 per prompt: no crash, 16 times the generation cost."""
+    trainer = GRPOTrainer(model=_TinyPolicy(), tokenizer=_StubTokenizer(), group_size=4, device="cpu")
+
+    assert trainer.algorithm.config.group_size == 4
+    assert trainer.generation_config.num_return_sequences == 4
+
+
+def test_a_generation_config_that_disagrees_with_group_size_is_refused():
+    from transformers import GenerationConfig
+
+    from thinkrl.algorithms.grpo import GRPOConfig
+
+    with pytest.raises(ValueError, match="group_size"):
+        GRPOTrainer(
+            model=_TinyPolicy(),
+            tokenizer=_StubTokenizer(),
+            config=GRPOConfig(group_size=4),
+            generation_config=GenerationConfig(do_sample=True, num_return_sequences=8),
+            device="cpu",
+        )
 
 
 @pytest.mark.parametrize("name", ROLLOUT_FAMILY)

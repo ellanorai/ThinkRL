@@ -12,6 +12,7 @@ from thinkrl.evaluation.periodic import build_periodic_evaluator
 from thinkrl.integration.vllm_client import VLLMClient
 from thinkrl.logging.rollout import RolloutInspector
 from thinkrl.training.distributed import unwrap_model, wrap_policy
+from thinkrl.training.rollout_tensors import build_local_rollout, build_vllm_rollout
 from thinkrl.utils.checkpoint import CheckpointManager, save_training_checkpoint
 from thinkrl.utils.logging import get_logger
 
@@ -43,6 +44,9 @@ class ReinforcePPTrainer:
         device: Union[str, torch.device] | None = None,
         use_vllm: bool = False,
         vllm_group_port: int = 51216,
+        vllm_url: str = "http://localhost:8000",
+        vllm_sync_world_size: int = 2,
+        precision: str = "fp32",
         **algo_kwargs,
     ):
         """
@@ -84,7 +88,11 @@ class ReinforcePPTrainer:
         if config is None:
             # Create from simple args
             self.algorithm = create_reinforce_pp(
-                policy_model=model, ref_model=ref_model, optimizer=optimizer, **algo_kwargs
+                policy_model=model,
+                ref_model=ref_model,
+                optimizer=optimizer,
+                precision=precision,
+                **algo_kwargs,
             )
         else:
             self.algorithm = REINFORCEPPAlgorithm(
@@ -92,20 +100,25 @@ class ReinforcePPTrainer:
                 ref_model=ref_model,
                 optimizer=optimizer,
                 config=config,
+                precision=precision,
             )
 
         # Ensure models are on device
         self.algorithm.to(self.device)
 
-        # Data parallel, when a process group is running. No-op otherwise, so a
-        # single-process run takes exactly the path it did before. The optimizer was built
-        # over the same parameter objects the wrapper holds, so it does not need rebuilding;
-        # DDP synchronises gradients on those tensors in place. See #128.
-        self.algorithm.policy_model = wrap_policy(self.algorithm.policy_model, self.device)
+        # Data parallel, when a process group is running and DeepSpeed isn't already wrapping the policy.
+        # No-op in single-process mode. See #128.
+        ds_wrapped = self.algorithm.policy_engine is not self.algorithm.policy_model
+        if not ds_wrapped:
+            self.algorithm.policy_model = wrap_policy(self.algorithm.policy_model, self.device)
 
         # Initialize VLLM Client if needed
         if self.use_vllm:
-            self.vllm_client = VLLMClient(group_port=vllm_group_port)
+            self.vllm_client = VLLMClient(
+                url=vllm_url,
+                group_port=vllm_group_port,
+                sync_world_size=vllm_sync_world_size,
+            )
             # Initialize weight sync on proper device
             self.vllm_client.init_weight_sync(self.device)
             # Verify compatibility before starting
@@ -125,6 +138,7 @@ class ReinforcePPTrainer:
         eval_every: int = 0,
         eval_batch_size: int = 8,
         eval_max_new_tokens: int = 128,
+        metric_logger: Any = None,
     ):
         """
         Main training loop.
@@ -268,10 +282,17 @@ class ReinforcePPTrainer:
 
                 rewards = self.reward_fn(prompts_text, completions_text, **kwargs).to(self.device)
 
-                # Handle batch size mismatch (if last batch is smaller)
-                curr_bs = len(prompts_text)
+                # One reward per completion. This used to truncate a longer reward tensor to
+                # fit, which hid a mismatch until the loss crashed on it, or silently trained
+                # on misaligned rewards when the shapes happened to broadcast.
+                curr_bs = len(completions_text)
                 if rewards.shape[0] != curr_bs:
-                    rewards = rewards[:curr_bs]
+                    raise ValueError(
+                        f"reward_fn returned {rewards.shape[0]} rewards for {curr_bs} "
+                        f"completions. It must return exactly one reward per completion, "
+                        f"in prompt-major order ({len(batch_prompts['prompt_text'])} prompts "
+                        f"x {num_return_sequences} samples)."
+                    )
 
                 rollout_data["rewards"] = rewards
 
@@ -284,12 +305,15 @@ class ReinforcePPTrainer:
                 # Take the last epoch metrics
                 step_metrics = metrics[-1] if metrics else {}
 
-                # Log to WandB
+                # Log to WandB and/or the metric logger
+                train_metrics = {
+                    f"train/{k}": v.item() if isinstance(v, torch.Tensor) else v for k, v in step_metrics.items()
+                }
+                train_metrics["train/rollout_reward_mean"] = rewards.mean().item()
                 if is_wandb_active:
-                    wandb_metrics = {
-                        f"train/{k}": v.item() if isinstance(v, torch.Tensor) else v for k, v in step_metrics.items()
-                    }
-                    wandb.log(wandb_metrics, step=step)
+                    wandb.log(train_metrics, step=step)
+                if metric_logger is not None:
+                    metric_logger.log(train_metrics, step=step)
 
                 if step % log_interval == 0:
                     loss_val = step_metrics.get("loss", 0.0)
@@ -312,6 +336,8 @@ class ReinforcePPTrainer:
                     step_metrics = {**step_metrics, **eval_metrics}
                     if is_wandb_active:
                         wandb.log(eval_metrics, step=step)
+                    if metric_logger is not None:
+                        metric_logger.log(eval_metrics, step=step)
 
                 if save_every and step % save_every == 0:
                     checkpoint()
@@ -325,11 +351,20 @@ class ReinforcePPTrainer:
         final_eval = evaluator.evaluate()
         if final_eval:
             step_metrics = {**step_metrics, **final_eval}
+            if is_wandb_active:
+                wandb.log(final_eval, step=step)
+            if metric_logger is not None:
+                metric_logger.log(final_eval, step=step)
         checkpoint()
 
     def make_experience(self, batch_prompts: dict[str, Any]) -> dict[str, torch.Tensor]:
         """
-        Generate rollouts and compute log probs.
+        Generate rollouts and build the tensors the algorithm trains on.
+
+        Each prompt is repeated once per sample up front (prompt-major), and both
+        generation paths then produce exactly one completion per row. The local path used
+        to repeat the prompts *and* pass num_return_sequences to generate(), sampling G*G
+        completions per prompt in baseline mode, which then crashed against G rewards.
         """
         prompts_text = batch_prompts["prompt_text"]
         input_ids = batch_prompts["input_ids"].to(self.device)
@@ -357,111 +392,42 @@ class ReinforcePPTrainer:
 
             output = self.vllm_client.generate(prompts_text, params, return_logprobs=True)
 
-            completions_text = output["text"]
-            token_ids_list = output["token_ids"]
-            log_probs_list = output["log_probs"]
-
-            # Convert token ID lists to tensors and pad
-            generated_ids = [torch.tensor(ids, dtype=torch.long, device=self.device) for ids in token_ids_list]
-            generated_ids_padded = torch.nn.utils.rnn.pad_sequence(
-                generated_ids, batch_first=True, padding_value=self.tokenizer.pad_token_id
+            # old_log_probs, when vLLM returns them, are aligned with labels so the
+            # first-epoch ratio is exactly pi/pi_old; see rollout_tensors.
+            result = build_vllm_rollout(
+                prompt_input_ids=input_ids,
+                prompt_attention_mask=attention_mask,
+                generated_token_ids=output["token_ids"],
+                pad_token_id=self.tokenizer.pad_token_id,
+                log_probs=output.get("log_probs"),
             )
-
-            # Build full sequences, labels, and aligned old_log_probs
-            full_sequences = []
-            labels = []
-            old_log_probs_list = []
-            has_valid_logprobs = bool(log_probs_list) and all(len(lp) > 0 for lp in log_probs_list)
-
-            for i in range(len(prompts_text)):
-                # Get unpadded prompt tokens
-                curr_input_ids = input_ids[i][attention_mask[i] == 1]
-                curr_gen_ids = generated_ids[i]
-
-                curr_full = torch.cat([curr_input_ids, curr_gen_ids])
-                full_sequences.append(curr_full)
-
-                # Labels: -100 for prompt tokens
-                curr_labels = curr_full.clone()
-                curr_labels[: len(curr_input_ids)] = -100
-                labels.append(curr_labels)
-
-                # Construct aligned old_log_probs for the full sequence.
-                # The algorithm's get_log_probs() applies a causal shift: logits[t]
-                # predicts labels[t+1], so log_probs[t] = log P(token[t+1] | context[0:t]).
-                # After the shift, generated token logprobs start at position
-                # (num_prompt_tokens - 1) in the output tensor. vLLM's logprobs[k]
-                # is the log prob of generating the k-th token, matching this alignment.
-                if has_valid_logprobs:
-                    curr_log_probs = torch.tensor(
-                        log_probs_list[i], dtype=torch.float, device=self.device
-                    )
-                    full_log_probs = torch.zeros(len(curr_full), device=self.device)
-                    num_prompt_tokens = len(curr_input_ids)
-                    start_pos = num_prompt_tokens - 1
-                    end_pos = min(start_pos + len(curr_log_probs), len(full_log_probs))
-                    use_len = end_pos - start_pos
-                    full_log_probs[start_pos:end_pos] = curr_log_probs[:use_len]
-                    old_log_probs_list.append(full_log_probs)
-
-            # Pad everything
-            full_sequences_padded = torch.nn.utils.rnn.pad_sequence(
-                full_sequences, batch_first=True, padding_value=self.tokenizer.pad_token_id
-            )
-            labels_padded = torch.nn.utils.rnn.pad_sequence(labels, batch_first=True, padding_value=-100)
-
-            result = {
-                "input_ids": full_sequences_padded,
-                "attention_mask": (full_sequences_padded != self.tokenizer.pad_token_id).long(),
-                "labels": labels_padded,
-                "generated_ids": generated_ids_padded,
-                "completions_text": completions_text,
-            }
-
-            # Include pre-computed old_log_probs if vLLM returned valid logprobs.
-            # This avoids a redundant forward pass in train_on_rollout().
-            if has_valid_logprobs and old_log_probs_list:
-                result["old_log_probs"] = torch.nn.utils.rnn.pad_sequence(
-                    old_log_probs_list, batch_first=True, padding_value=0.0
-                )
-
+            result["completions_text"] = output["text"]
             return result
 
-        else:
-            # --- Local Generation ---
-            with torch.no_grad():
-                # DDP proxies forward, not generate, so this goes to the module beneath.
-                policy = unwrap_model(self.algorithm.policy_model)
-                policy.eval()
-                outputs = policy.generate(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    max_new_tokens=self.generation_config.max_new_tokens,
-                    do_sample=self.generation_config.do_sample,
-                    temperature=self.generation_config.temperature,
-                    top_p=self.generation_config.top_p,
-                    top_k=self.generation_config.top_k,
-                    num_return_sequences=self.generation_config.num_return_sequences,
-                    pad_token_id=self.tokenizer.pad_token_id,
-                    eos_token_id=self.tokenizer.eos_token_id,
-                    return_dict_in_generate=True,
-                    output_scores=True,
-                )
+        # --- Local Generation ---
+        with torch.no_grad():
+            # DDP proxies forward, not generate, so this goes to the module beneath.
+            policy = unwrap_model(self.algorithm.policy_model)
+            policy.eval()
+            sequences = policy.generate(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                max_new_tokens=self.generation_config.max_new_tokens,
+                do_sample=self.generation_config.do_sample,
+                temperature=self.generation_config.temperature,
+                top_p=self.generation_config.top_p,
+                top_k=self.generation_config.top_k,
+                # The prompts are already repeated per sample above.
+                num_return_sequences=1,
+                pad_token_id=self.tokenizer.pad_token_id,
+                eos_token_id=self.tokenizer.eos_token_id,
+            )
 
-                # Set model back to train mode after generation
-                policy.train()
+            # Set model back to train mode after generation
+            policy.train()
 
-                full_sequences = outputs.sequences
-
-                input_len = input_ids.shape[1]
-                generated_ids = full_sequences[:, input_len:]
-
-                labels = full_sequences.clone()
-                labels[:, :input_len] = -100
-
-            return {
-                "input_ids": full_sequences,
-                "attention_mask": (full_sequences != self.tokenizer.pad_token_id).long(),
-                "labels": labels,
-                "generated_ids": generated_ids,
-            }
+        return build_local_rollout(
+            sequences,
+            prompt_attention_mask=attention_mask,
+            eos_token_id=self.tokenizer.eos_token_id,
+        )

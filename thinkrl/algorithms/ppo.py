@@ -359,22 +359,19 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
             self.value_optimizer.zero_grad()
 
         # Forward & Loss
-        loss_dict = self.compute_loss(batch)
-        loss = loss_dict["loss"]
-        loss.backward()
+        with self.mp.autocast():
+            loss_dict = self.compute_loss(batch)
+            loss = loss_dict["loss"]
+        self.mp.backward(loss)
 
         # Clipping & Stepping
-        # Policy
+        pairs: list[tuple[Optimizer, nn.Module | None]] = []
         if self.optimizer:
-            if self.config.clip_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(self.policy_model.parameters(), self.config.clip_grad_norm)
-            self.optimizer.step()
-
-        # Value (if separate)
+            pairs.append((self.optimizer, self.policy_model))
         if self.value_optimizer and self.value_model:
-            if self.config.clip_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(self.value_model.parameters(), self.config.clip_grad_norm)
-            self.value_optimizer.step()
+            pairs.append((self.value_optimizer, self.value_model))
+        if pairs:
+            self.mp.step_optimizers(pairs, max_grad_norm=self.config.clip_grad_norm)
 
         return {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()}
 

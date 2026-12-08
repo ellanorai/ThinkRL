@@ -47,6 +47,7 @@ class RMConfig:
     # Logging and output
     logging_steps: int = 10
     output_dir: str = "./rm_output"
+    precision: str = "fp32"
 
 
 class RMTrainer:
@@ -169,6 +170,15 @@ class RMTrainer:
         self.model.to(self.device)
         self.model.train()
 
+        from thinkrl.training.mixed_precision import MixedPrecisionTrainer, check_optimizable_dtype
+
+        check_optimizable_dtype(self.model)
+        mp = MixedPrecisionTrainer(
+            precision=self.args.precision,
+            max_grad_norm=self.args.max_grad_norm,
+            device=self.device.type,
+        )
+
         optimizer = torch.optim.AdamW(
             self.model.parameters(),
             lr=self.args.learning_rate,
@@ -187,12 +197,12 @@ class RMTrainer:
         for epoch in range(self.args.num_train_epochs):
             progress = tqdm(dataloader, desc=f"RM epoch {epoch + 1}/{self.args.num_train_epochs}")
             for step, batch in enumerate(progress):
-                loss, step_metrics = self.compute_loss(batch)
-                (loss / self.args.gradient_accumulation_steps).backward()
+                with mp.autocast():
+                    loss, step_metrics = self.compute_loss(batch)
+                mp.backward(loss / self.args.gradient_accumulation_steps)
 
                 if (step + 1) % self.args.gradient_accumulation_steps == 0:
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.args.max_grad_norm)
-                    optimizer.step()
+                    mp.step_optimizers([(optimizer, self.model)], max_grad_norm=self.args.max_grad_norm)
                     if scheduler is not None:
                         scheduler.step()
                     optimizer.zero_grad()

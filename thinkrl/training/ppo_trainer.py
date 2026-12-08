@@ -35,6 +35,7 @@ class PPOTrainer(GRPOTrainer):
         config: PPOConfig | None = None,
         optimizer: Optimizer | None = None,
         value_optimizer: Optimizer | None = None,
+        precision: str = "fp32",
         **kwargs,
     ):
         algorithm = PPOAlgorithm(
@@ -44,5 +45,6 @@ class PPOTrainer(GRPOTrainer):
             optimizer=optimizer,
             value_optimizer=value_optimizer,
             config=config or PPOConfig(),
+            precision=precision,
         )
         super().__init__(algorithm=algorithm, **kwargs)

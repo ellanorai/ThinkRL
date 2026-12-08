@@ -1,4 +1,3 @@
-import importlib.util
 import os
 from pathlib import Path
 import sys
@@ -14,6 +13,15 @@ try:
 except ImportError:
     sys.exit("Error: typer is required for CLI. Install with: pip install typer")
 
+from thinkrl.cli.options import (
+    LORA_INIT_HELP,
+    PRECISION_HELP,
+    TRUST_REMOTE_CODE_HELP,
+    UmbrellaHelpCommand,
+    resolve_precision,
+)
+from thinkrl.cli.rewards import REMOTE_RM_HELP, REWARD_FN_HELP, build_reward
+
 
 app = typer.Typer(
     name="kto",
@@ -23,7 +31,7 @@ app = typer.Typer(
 )
 
 
-@app.command(name="kto")
+@app.command(name="kto", cls=UmbrellaHelpCommand)
 def kto_cmd(
     model: Annotated[str, Option("--model", "-m", help="Model name or path")],
     dataset: Annotated[str, Option("--dataset", "-d", help="Prompt dataset name or path")],
@@ -46,18 +54,25 @@ def kto_cmd(
     steps: Annotated[int, Option("--steps", help="Number of training steps")] = 1000,
     n_epochs: Annotated[int, Option("--n-epochs", help="Number of epochs per rollout")] = 1,
     lora_r: Annotated[int | None, Option("--lora-r", help="LoRA rank (enables LoRA if set)")] = None,
+    trust_remote_code: Annotated[
+        bool, Option("--trust-remote-code/--no-trust-remote-code", help=TRUST_REMOTE_CODE_HELP)
+    ] = False,
     lora_init: Annotated[
-        str, Option("--lora-init", help="LoRA init type: 'default', 'garbage', 'pissa', 'pissa_niter_[n]'")
+        str, Option("--lora-init", help=LORA_INIT_HELP)
     ] = "default",
-    bf16: Annotated[bool, Option("--bf16/--no-bf16", help="Use bfloat16 precision")] = True,
-    fp16: Annotated[bool, Option("--fp16/--no-fp16", help="Use float16 precision")] = False,
+    precision: Annotated[str | None, Option("--precision", help=PRECISION_HELP)] = None,
+    bf16: Annotated[bool | None, Option("--bf16/--no-bf16", hidden=True)] = None,
+    fp16: Annotated[bool | None, Option("--fp16/--no-fp16", hidden=True)] = None,
     flash_attention: Annotated[
-        bool, Option("--flash-attention/--no-flash-attention", help="Use Flash Attention 2")
-    ] = True,
-    use_vllm: Annotated[bool, Option("--vllm/--no-vllm", help="Use vLLM for generation")] = False,
-    reward_fn: Annotated[
-        str | None, Option("--reward-fn", help="Path to reward function (module.py:func_name)")
-    ] = None,
+        bool, Option(
+            "--flash-attn/--no-flash-attn",
+            "--flash-attention/--no-flash-attention",
+            help="Use Flash Attention 2 (falls back to the default attention if flash-attn is not installed)",
+        )
+    ] = False,
+    use_vllm: Annotated[bool, Option("--use-vllm/--no-use-vllm", "--vllm/--no-vllm", help="Use vLLM for generation")] = False,
+    reward_fn: Annotated[str | None, Option("--reward-fn", help=REWARD_FN_HELP)] = None,
+    remote_rm_url: Annotated[str | None, Option("--remote-rm-url", help=REMOTE_RM_HELP)] = None,
     target_column: Annotated[str, Option("--target-column", help="Column name for target answers")] = "answer",
     dry_run: Annotated[bool, Option("--dry-run", help="Initialize and validate, but do not train")] = False,
 ):
@@ -71,6 +86,12 @@ def kto_cmd(
     Example:
         thinkrl kto --model meta-llama/Llama-3.1-8B --dataset gsm8k --beta 0.1
     """
+    if reward_fn and remote_rm_url:
+        typer.echo("Error: --reward-fn and --remote-rm-url were both given. Pass at most one.", err=True)
+        raise typer.Exit(1)
+
+    resolved_precision, use_bf16, use_fp16 = resolve_precision(precision=precision, bf16=bf16, fp16=fp16)
+
     typer.echo("=" * 60)
     typer.echo("ThinkRL KTO (Kahneman-Tversky Optimization)")
     typer.echo("=" * 60)
@@ -79,7 +100,18 @@ def kto_cmd(
     typer.echo(f"Output: {output_dir}")
     typer.echo(f"Beta: {beta}")
     typer.echo(f"Steps: {steps}")
+    typer.echo(f"Precision: {resolved_precision}")
     typer.echo()
+
+    if reward_fn or remote_rm_url:
+        reward_func_callable = build_reward(reward_fn, remote_rm_url)
+    else:
+        typer.echo("Warning: No reward function provided. Using dummy equality-based reward.")
+
+        def reward_func_callable(prompts, completions, targets=None, **kwargs):
+            if not targets:
+                return torch.zeros(len(completions))
+            return torch.tensor([1.0 if t.strip() in c else 0.0 for c, t in zip(completions, targets)])
 
     from thinkrl.algorithms.kto import KTOConfig
     from thinkrl.data.datasets import RLHFDataset
@@ -91,33 +123,30 @@ def kto_cmd(
     local_rank = get_local_rank()
 
     typer.echo("Loading models...")
-    if fp16:
-        bf16 = False
-        
     policy_model = get_model(
         model,
         model_type="actor",
-        bf16=bf16,
-        fp16=fp16,
+        bf16=use_bf16,
+        fp16=use_fp16,
         use_flash_attention=flash_attention,
-        trust_remote_code=True,
+        trust_remote_code=trust_remote_code,
         lora_rank=lora_r if lora_r else 0,
         lora_init_type=lora_init,
         device_map={"": local_rank} if torch.cuda.is_available() else None,
     )
-    
+
     ref_model = get_model(
         model,
         model_type="ref",
-        bf16=bf16,
-        fp16=fp16,
+        bf16=use_bf16,
+        fp16=use_fp16,
         use_flash_attention=flash_attention,
-        trust_remote_code=True,
+        trust_remote_code=trust_remote_code,
         lora_rank=0,
         device_map={"": local_rank} if torch.cuda.is_available() else None,
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(model, padding_side="left")
+    tokenizer = AutoTokenizer.from_pretrained(model, padding_side="left", trust_remote_code=trust_remote_code)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -131,33 +160,6 @@ def kto_cmd(
         target_column=target_column,
         dataset_config=dataset_config,
     )
-
-    if reward_fn:
-        if ":" in reward_fn:
-            module_path, func_name = reward_fn.split(":")
-        else:
-            module_path, func_name = reward_fn, "reward_fn"
-
-        try:
-            spec = importlib.util.spec_from_file_location("reward_module", module_path)
-            if spec is None or spec.loader is None:
-                raise ImportError(f"could not load a module spec from {module_path}")
-            reward_module = importlib.util.module_from_spec(spec)
-            sys.modules["reward_module"] = reward_module
-            spec.loader.exec_module(reward_module)
-            reward_func_callable = getattr(reward_module, func_name)
-            typer.echo(f"Loaded reward function '{func_name}' from {module_path}")
-        except Exception as e:
-            typer.echo(f"Error loading reward function: {e}")
-            raise typer.Exit(1) from e
-    else:
-        typer.echo("Warning: No reward function provided. Using dummy equality-based reward.")
-
-        def reward_func_callable(prompts, completions, targets=None, **kwargs):
-            if not targets:
-                return torch.zeros(len(completions))
-            # Rough equality check
-            return torch.tensor([1.0 if t.strip() in c else 0.0 for c, t in zip(completions, targets)])
 
     config = KTOConfig(
         learning_rate=learning_rate,
@@ -176,7 +178,9 @@ def kto_cmd(
         dataset=train_dataset,
         reward_fn=reward_func_callable,
         config=config,
+        use_vllm=use_vllm,
         reward_threshold=reward_threshold,
+        precision=resolved_precision,
     )
 
     if dry_run:
