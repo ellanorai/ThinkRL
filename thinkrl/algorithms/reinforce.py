@@ -24,6 +24,7 @@ import torch.nn as nn
 from torch.optim import Optimizer
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
+from thinkrl.algorithms.policy_update import step_policy
 from thinkrl.models.loss import EntropyLoss
 from thinkrl.utils.logging import get_logger
 
@@ -198,7 +199,7 @@ class REINFORCEAlgorithm(BaseRLHFAlgorithm):
         input_ids = batch["input_ids"]
         attention_mask = batch["attention_mask"]
         labels = batch["labels"]
-        rewards = batch["rewards"]
+        rewards = batch["rewards"].float()
 
         device = input_ids.device
 
@@ -302,19 +303,14 @@ class REINFORCEAlgorithm(BaseRLHFAlgorithm):
 
         loss.backward()
 
-        grad_norm = nn.utils.clip_grad_norm_(
-            self.policy_model.parameters(),
-            self.config.clip_grad_norm,
-        )
-
-        self.optimizer.step()
+        grad_norm = step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
 
         # Sync weights if using vLLM
-        if self.use_vllm and self.vllm_client:
+        if grad_norm and self.use_vllm and self.vllm_client:
             self.sync_vllm_weights()
 
         metrics = {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()}
-        metrics["grad_norm"] = grad_norm.item() if isinstance(grad_norm, torch.Tensor) else grad_norm
+        metrics["grad_norm"] = grad_norm
 
         return metrics
 

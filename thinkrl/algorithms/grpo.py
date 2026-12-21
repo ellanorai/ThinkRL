@@ -25,6 +25,7 @@ import torch.nn as nn
 from torch.optim import Optimizer
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
+from thinkrl.algorithms.policy_update import center_group_rewards, step_policy
 from thinkrl.models.loss import GRPOLoss
 from thinkrl.utils.logging import get_logger
 
@@ -118,18 +119,9 @@ class GRPOAlgorithm(BaseRLHFAlgorithm):
                 "Ensure data is sampled and batched in complete groups."
             )
 
-        # Reshape to [Num_Groups, Group_Size]
-        # grouped_rewards: {r_1, ..., r_G} for each question q
-        grouped_rewards = rewards.view(-1, cfg.group_size)
-
-        # Compute mean and std per group
-        # Note: Using unbiased=False (population std) matches standard normalization practices in DL.
-        mean = grouped_rewards.mean(dim=1, keepdim=True)
-        std = grouped_rewards.std(dim=1, keepdim=True, unbiased=False)
-
-        # Normalize
-        # A_i = (r_i - mean) / std
-        advantages = (grouped_rewards - mean) / (std + cfg.advantage_eps)
+        centered = center_group_rewards(rewards, cfg.group_size)
+        std = centered.std(dim=1, keepdim=True, unbiased=False)
+        advantages = centered / (std + cfg.advantage_eps)
 
         # Flatten back to [BatchSize]
         return advantages.view(-1)
@@ -245,19 +237,14 @@ class GRPOAlgorithm(BaseRLHFAlgorithm):
 
         loss.backward()
 
-        grad_norm = nn.utils.clip_grad_norm_(
-            self.policy_model.parameters(),
-            self.config.clip_grad_norm,
-        )
+        grad_norm = step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
 
-        self.optimizer.step()
-
-        if self.use_vllm and self.vllm_client:
+        if grad_norm and self.use_vllm and self.vllm_client:
             self.sync_vllm_weights()
 
         # Return scalars
         metrics = {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()}
-        metrics["grad_norm"] = grad_norm.item()
+        metrics["grad_norm"] = grad_norm
 
         return metrics
 

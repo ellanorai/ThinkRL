@@ -36,6 +36,7 @@ except ImportError:
     deepspeed = None
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
+from thinkrl.algorithms.policy_update import center_group_rewards, step_policy
 from thinkrl.models.loss import PolicyLoss
 from thinkrl.utils.logging import get_logger
 
@@ -223,7 +224,7 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
         input_ids = batch["input_ids"]
         attention_mask = batch["attention_mask"]
         labels = batch["labels"]
-        rewards = batch["rewards"]  # [B]
+        rewards = batch["rewards"].float()  # [B]
         old_log_probs = batch["old_log_probs"]  # [B, S]
 
         # Token mask (completion only)
@@ -294,16 +295,7 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
                 batch_size % group_size == 0
             ), f"Batch size {batch_size} must be divisible by group size {group_size}"
 
-            # Reshape to [Groups, K]
-            r_grouped = rewards.view(-1, group_size)
-
-            # Step 1: Subtract Group Mean (Local Baseline)
-            # A' = R - Mean(R_group)
-            group_mean = r_grouped.mean(dim=1, keepdim=True)
-            advantages_centered = r_grouped - group_mean
-
-            # Flatten back to [B]
-            advantages_centered = advantages_centered.view(-1)
+            advantages_centered = center_group_rewards(rewards, group_size).flatten()
 
             # Step 2: Global Normalization (Eq 7)
             # Normalize the centered advantages across the GLOBAL batch
@@ -409,13 +401,9 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
                         if param.grad is not None:
                             param.grad.mul_(grad_accum_steps / self.pending_batches)
                 self.pending_batches = 0
-                grad_norm = nn.utils.clip_grad_norm_(
-                    self.policy_model.parameters(),
-                    self.config.clip_grad_norm,
-                )
-                self.optimizer.step()
+                grad_norm = step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
                 self.optimizer.zero_grad()
-                metrics["grad_norm"] = grad_norm.item()
+                metrics["grad_norm"] = grad_norm
 
         # Ensure all metrics are floats (for logging)
         return {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in metrics.items()}

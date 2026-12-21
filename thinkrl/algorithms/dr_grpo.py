@@ -27,6 +27,7 @@ import torch.nn as nn
 from torch.optim import Optimizer
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
+from thinkrl.algorithms.policy_update import center_group_rewards, step_policy
 from thinkrl.models.loss import EntropyLoss, GRPOLoss
 from thinkrl.utils.logging import get_logger
 
@@ -130,15 +131,7 @@ class DrGRPOAlgorithm(BaseRLHFAlgorithm):
             )
 
         # 1. Group-relative baseline (Centering)
-        # Reshape to [Num_Groups, Group_Size]
-        grouped_rewards = rewards.view(-1, cfg.group_size)
-
-        # Mean per group (the baseline)
-        group_means = grouped_rewards.mean(dim=1, keepdim=True)
-
-        # A_i = R_i - mean(group)
-        # We do NOT divide by std (sigma), avoiding difficulty bias.
-        advantages = grouped_rewards - group_means
+        advantages = center_group_rewards(rewards, cfg.group_size)
 
         # Flatten back to [BatchSize]
         return advantages.view(-1)
@@ -254,19 +247,14 @@ class DrGRPOAlgorithm(BaseRLHFAlgorithm):
 
         loss.backward()
 
-        grad_norm = nn.utils.clip_grad_norm_(
-            self.policy_model.parameters(),
-            self.config.clip_grad_norm,
-        )
+        grad_norm = step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
 
-        self.optimizer.step()
-
-        if self.use_vllm and self.vllm_client:
+        if grad_norm and self.use_vllm and self.vllm_client:
             self.sync_vllm_weights()
 
         metrics = {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items() if k != "loss"}
         metrics["loss"] = loss.item()
-        metrics["grad_norm"] = grad_norm.item()
+        metrics["grad_norm"] = grad_norm
 
         return metrics
 

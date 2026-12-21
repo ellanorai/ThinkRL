@@ -55,7 +55,10 @@ class RLOOAlgorithm(BaseRLHFAlgorithm):
         if rewards.ndim != 1 or not rewards.numel() or rewards.numel() % k:
             raise ValueError("Expected complete prompt-major groups of scalar rewards")
         grouped = rewards.view(-1, k)
-        return ((grouped.sum(1, keepdim=True) - grouped) / (k - 1)).flatten()
+        # Subtract an anchor first to preserve exact ties for fractional rewards.
+        anchor = grouped[:, :1]
+        shifted = grouped - anchor
+        return (anchor + (shifted.sum(1, keepdim=True) - shifted) / (k - 1)).flatten()
 
     def compute_loss(self, batch):
         labels = batch["labels"].masked_fill(batch["attention_mask"] == 0, -100)

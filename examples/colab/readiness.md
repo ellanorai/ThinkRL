@@ -27,6 +27,36 @@ These checks do not establish convergence, reward quality, or paper reproduction
 | ORPO | The trainer used preference pairs without a reference model. |
 | RLOO | The trainer used a frozen reference and a leave-one-out baseline. |
 
+## Equal rewards on Qwen2.5-0.5B-Instruct
+
+Run this check from a ThinkRL installation with CUDA and the Colab dependencies.
+
+```sh
+python examples/colab/check_equal_rewards.py --output equal-rewards.json
+```
+
+The [RTX 3050 report](equal-rewards-rtx3050.json) covers all 17 trainers with rank-16 LoRA.
+This is a short check of the training code. It uses four generated tokens per answer
+and controlled feedback. It does not measure GSM8K accuracy.
+
+For online groups, the first and fourth calls return mixed scores. The second returns
+all zeros and the third returns all ones. Each group has four responses. The report lists
+the feedback call number at each policy optimizer step in `updates`. The `gradient_max`
+values are the largest absolute policy gradients after clipping at those steps.
+
+| Methods | Observed result |
+|---|---|
+| DAPO, Dr.GRPO, GSPO | The policy updated on calls 1 and 4. |
+| COPO | The test supplied controlled scores after training the reward head. Ties produced no pair. Updates occurred on calls 1 and 4. |
+| REINFORCE | Calls 1, 3 and 4 updated the policy. A positive constant return can give a gradient without a baseline. |
+| GRPO, PAPO, RLOO, REINFORCE++ | All four calls gave nonzero gradients. Reference penalties or other objectives can still contribute when external rewards match. |
+| PPO, VAPO, PRIME, KTO | All four calls gave nonzero gradients. These methods also use value estimates, process rewards or binary labels. |
+| STaR | The first answer and its hinted retry failed. Later answers passed. Fine-tuning started after five feedback calls. |
+| DPO, IPO, ORPO | These methods used fixed preference pairs. Zero in `updates` means no scalar feedback callback was needed. |
+
+The regression tests in `tests/test_algorithms/test_equal_rewards.py` turn off auxiliary
+penalties to check that zero gradients leave both weights and AdamW step counters unchanged.
+
 ## Feedback
 
 Human and AI feedback refer to the source of the labels or scores.

@@ -302,11 +302,10 @@ class GRPOTrainer:
 
                 grouped = rewards.view(-1, num_return_sequences)
                 dead = int((grouped.std(dim=1, unbiased=False) == 0).sum())
-                if dead:
+                if num_return_sequences > 1 and dead:
                     logger.warning(
-                        f"Step {step}: {dead}/{grouped.shape[0]} groups have zero reward "
-                        f"variance, so they contribute no gradient. The reward function may "
-                        f"not be discriminating between completions."
+                        f"Step {step}: {dead}/{grouped.shape[0]} groups have zero reward variance. "
+                        "Other loss terms may still contribute gradients."
                     )
 
                 # 3. Train Step
