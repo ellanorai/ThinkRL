@@ -143,10 +143,6 @@ def test_create_reinforce_pp_accepts_a_prebuilt_config():
 
 def test_every_non_stub_registered_algorithm_has_a_factory():
     """Matches on the class the factory builds, so registry aliases do not create false gaps."""
-    # KTO, ORPO and RLOO raise NotImplementedError from __init__ (see #76); they are
-    # excluded here rather than silently passing.
-    stubs = {"kto", "orpo", "rloo"}
-
     # Some modules use postponed annotations, so the return type may be a string.
     built = {
         getattr(returns, "__name__", returns)
@@ -155,5 +151,5 @@ def test_every_non_stub_registered_algorithm_has_a_factory():
         for returns in [getattr(algorithms, name).__annotations__.get("return")]
     }
 
-    registered = {cls.__name__ for name, cls in algorithms.ALGORITHMS.items() if name not in stubs}
+    registered = {cls.__name__ for cls in algorithms.ALGORITHMS.values()}
     assert registered - built == set()

@@ -289,20 +289,10 @@ class TestPreferenceDataset:
 
         sample = dataset[0]
 
-        # Input: "this is prompt 1.this is chosen 1.<EOS>"
-        # The Dataset implementation joins with NO space: f"{prompt}{chosen}{eos}"
-        # Prompt: "this is prompt 1."
-        # Chosen: "this is chosen 1."
-        # Full: "this is prompt 1.this is chosen 1.<EOS>"
-        # Tokens (space split in MockTokenizer): "this", "is", "prompt", "1.this", "is", "chosen", "1.<EOS>"
-        # IDs: [4, 2, 6, 6, 2, 6, 7]
-
-        expected_chosen_ids = torch.tensor([4, 2, 6, 6, 2, 6, 7])
-
-        # Rejected: "this is prompt 1.this is rejected 1.<EOS>"
-        # Tokens: "this", "is", "prompt", "1.this", "is", "rejected", "1.<EOS>"
-        # IDs: [4, 2, 6, 6, 2, 8, 7]
-        expected_rejected_ids = torch.tensor([4, 2, 6, 6, 2, 8, 7])
+        # Keep the first answer token separate from the last prompt token.
+        assert sample["prompt_length"] == 4
+        expected_chosen_ids = torch.tensor([4, 2, 6, 2, 4, 2, 6, 7])
+        expected_rejected_ids = torch.tensor([4, 2, 6, 2, 4, 2, 8, 7])
 
         assert "chosen_input_ids" in sample
         assert "chosen_attention_mask" in sample

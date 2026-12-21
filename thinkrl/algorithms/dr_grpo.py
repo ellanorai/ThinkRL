@@ -12,8 +12,7 @@ Key features:
 - Critic-free like GRPO
 
 Reference:
-- OpenRLHF implementation
-- DAPO paper discussions
+- Liu et al., Understanding R1-Zero-Like Training, arXiv:2503.20783, section 3
 
 Author: EllanorAI
 """

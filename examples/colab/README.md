@@ -1,7 +1,38 @@
-# Test SmolLM2-135M with IPO and Dr.GRPO
+# Compare ThinkRL trainers on GSM8K
+
+Open [the LoRA notebook](./ThinkRL_GSM8K_Algorithms.ipynb) in Colab. Select a GPU and run all cells.
+Change `ALGORITHM` and run the configuration cell and the following cells again.
+Each run starts from the same pretrained model. Each score archive includes the branch commit,
+prompt hash, selected rows and a check for changes to the LoRA parameters.
+
+| Names | Training data and behavior |
+|---|---|
+| `dr_grpo`, `grpo`, `gspo`, `dapo`, `rloo`, `reinforce`, `reinforce_pp` | The verifier scores sampled answers. REINFORCE++ uses its baseline mode. |
+| `ppo`, `vapo` | The verifier scores answers. A trainable value head uses a frozen backbone. |
+| `star` | One iteration filters generated solutions. A second attempt can use the training answer as a hint. Test prompts contain no hints. |
+| `prime`, `kto` | PRIME trains a separate LoRA process reward model using binary feedback. KTO converts scores to labels. |
+| `papo` | This tests text masking only. GSM8K has no images. |
+| `dpo`, `ipo`, `orpo` | Each training solution is paired with a copy whose final number differs by one. |
+| `copo` | A reward head learns from these synthetic pairs. It scores generated answers. |
+
+The same test rows support all methods. Training costs and access to worked solutions differ.
+Synthetic pairs are a basic integration check. They do not represent human preferences.
+Strict scoring checks the last line for `####` and the correct number. Legacy scoring allows
+a numeric fallback and adds a format bonus for online training except PRIME. Legacy Dr.GRPO
+also uses the earlier sampling settings and adapter dropout. Compare runs with the same scoring mode.
+The default is Qwen2.5-0.5B-Instruct. Reduce the group size to 2 and the evaluation batch size to 1
+if GPU memory is insufficient. Use the same settings across the runs you compare.
+
+The [local RTX 3050 pilot](./gsm8k-rtx3050.json) used SmolLM2-135M with a separate
+[direct-answer protocol](./readiness.md). The base model got 2 of 100 correct. Dr.GRPO got 3 of 100.
+Only 6 of 128 groups contained a mix of correct and incorrect answers.
+
+## Test SmolLM2-135M with IPO and Dr.GRPO
 
 Use [the GPU notebook](./ThinkRL_IPO_DrGRPO.ipynb) to load the latest commit on `fix/trainer-audit-colab`. The notebook displays the commit and checks the import path.
 Select a GPU runtime in Google Colab and run all cells.
+
+For a math test with binary rewards, use the [GSM8K notebook](./ThinkRL_GSM8K_DrGRPO.ipynb). See the [protocol and trainer checks](./readiness.md).
 
 ## Use local changes
 
@@ -61,11 +92,6 @@ The single extra correct answer for IPO on the normalized metric is insufficient
 
 Install the CUDA build of PyTorch for your computer. Install the dependencies in
 `examples/colab/requirements.txt` and install ThinkRL with `python -m pip install -e .`.
-Use [the GPU notebook](./ThinkRL_IPO_DrGRPO.ipynb) to load the latest commit on `fix/trainer-audit-colab`. The notebook displays the commit and checks the import path.
-Select a GPU runtime in Google Colab and run all cells.
-
-## Use local changes
-
 From the root of ThinkRL, run the command below. Select an unused output directory for each run.
 
 ```sh

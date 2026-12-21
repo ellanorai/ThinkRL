@@ -316,7 +316,7 @@ class PreferenceDataset(BaseRLHFDataset):
         # Format: Prompt + Response + EOS
         def tokenize_pair(text_a, text_b):
             # Note: Simple concatenation. In real scenarios, use chat templates.
-            full_text = f"{text_a}{text_b}{self.tokenizer.eos_token}"
+            full_text = f"{text_a} {text_b}{self.tokenizer.eos_token or ''}"
             return self.tokenizer(
                 full_text,
                 max_length=self.max_length,

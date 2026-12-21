@@ -21,9 +21,12 @@ Author: EllanorAI
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+
+import torch
+import torch.nn.functional as F
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
+from thinkrl.algorithms.policy_update import PolicyUpdate
 
 
 @dataclass
@@ -54,55 +57,77 @@ class ORPOConfig:
     # Gradient clipping
     clip_grad_norm: float = 1.0
 
+    def __post_init__(self):
+        if self.use_reference_model:
+            raise ValueError("ORPO is reference-free")
+        if self.beta < 0 or self.lambda_sft < 0 or self.beta + self.lambda_sft == 0:
+            raise ValueError("At least one loss weight must be positive and neither can be negative")
+        if not 0 < self.odds_ratio_eps < 1 or not 0 <= self.label_smoothing < 0.5:
+            raise ValueError("Invalid odds ratio epsilon or label smoothing")
+        if self.n_epochs < 1 or self.batch_size < 1 or self.learning_rate <= 0:
+            raise ValueError("Epochs, batch size and learning rate must be positive")
+
 
 class ORPOAlgorithm(BaseRLHFAlgorithm):
-    """
-    ORPO (Odds Ratio Preference Optimization) Algorithm.
+    """Hong et al. (2024), equations 3-7. https://arxiv.org/abs/2403.07691"""
 
-    Combines SFT loss with an odds ratio-based preference loss:
+    def __init__(self, policy_model, config=None, optimizer=None, **kwargs):
+        cfg = config or ORPOConfig()
+        super().__init__(
+            policy_model=policy_model,
+            optimizer=optimizer,
+            learning_rate=cfg.learning_rate,
+            clip_grad_norm=cfg.clip_grad_norm,
+            **kwargs,
+        )
+        self.config = cfg
+        if optimizer is None:
+            self.optimizer.param_groups[0]["weight_decay"] = 0.0
+        self.update = PolicyUpdate(policy_model, self.optimizer, cfg.gradient_accumulation_steps, cfg.clip_grad_norm)
 
-    L_ORPO = L_SFT + beta * L_OR
+    def compute_odds_ratio(self, chosen_logps, rejected_logps):
+        """Return the log odds ratio. expm1 avoids cancellation near probability one."""
 
-    where:
-    - L_SFT is the standard language modeling loss on chosen responses
-    - L_OR is the log odds ratio between chosen and rejected
+        def log_odds(logp):
+            logp = logp.float()
+            return logp - (-torch.expm1(logp)).clamp_min(self.config.odds_ratio_eps).log()
 
-    Key advantage: No reference model needed, reducing memory by ~50%
+        return log_odds(chosen_logps) - log_odds(rejected_logps)
 
-    TODO: Implement algorithm
-    """
+    def compute_loss(self, batch):
+        def combine(key):
+            return torch.cat([batch[f"{side}_{key}"] for side in ("chosen", "rejected")])
 
-    def __init__(
-        self,
-        policy_model,
-        config: ORPOConfig | None = None,
-        **kwargs,
-    ):
-        raise NotImplementedError("ORPO algorithm not yet implemented")
+        ids, attention = combine("input_ids"), combine("attention_mask")
+        labels = combine("labels").masked_fill(attention == 0, -100)
+        lengths = (labels[:, 1:] != -100).sum(1)
+        if (lengths == 0).any():
+            raise ValueError("Each ORPO response must have a prediction target after truncation")
+        outputs = self.policy_model(input_ids=ids, attention_mask=attention)
+        sums = self.get_log_probs(outputs, labels).float().sum(1)
+        chosen, rejected = (sums / lengths).chunk(2)
+        sft = -chosen.mean()
+        ratio = self.compute_odds_ratio(chosen, rejected)
+        smooth = self.config.label_smoothing
+        preference = -((1 - smooth) * F.logsigmoid(ratio) + smooth * F.logsigmoid(-ratio)).mean()
+        return {
+            "loss": self.config.lambda_sft * sft + self.config.beta * preference,
+            "sft_loss": sft,
+            "odds_ratio_loss": preference,
+            "log_odds": ratio.mean(),
+        }
 
-    def compute_odds_ratio(
-        self,
-        chosen_logps: Any,
-        rejected_logps: Any,
-    ) -> Any:
-        """Compute odds ratio between chosen and rejected."""
-        raise NotImplementedError
+    def compute_sft_loss(self, batch):
+        return self.compute_loss(batch)["sft_loss"]
 
-    def compute_sft_loss(self, batch: dict[str, Any]) -> Any:
-        """Compute SFT loss on chosen responses."""
-        raise NotImplementedError
+    def compute_odds_ratio_loss(self, batch):
+        return self.compute_loss(batch)["odds_ratio_loss"]
 
-    def compute_odds_ratio_loss(self, batch: dict[str, Any]) -> Any:
-        """Compute odds ratio preference loss."""
-        raise NotImplementedError
-
-    def compute_loss(self, batch: dict[str, Any]) -> dict[str, Any]:
-        """Compute combined ORPO loss."""
-        raise NotImplementedError
-
-    def training_step(self, batch: dict[str, Any]) -> dict[str, Any]:
-        """Perform a single training step."""
-        raise NotImplementedError
+    def training_step(self, batch):
+        self.policy_model.train()
+        metrics = self.compute_loss(batch)
+        metrics["grad_norm"] = self.update.backward(metrics["loss"])
+        return {k: float(v.detach()) if torch.is_tensor(v) else v for k, v in metrics.items()}
 
 
 def create_orpo(

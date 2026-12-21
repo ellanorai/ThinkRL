@@ -241,11 +241,10 @@ DPO, PRM and multimodal PAPO examples are not written yet.
 - **Data Pipeline**: Datasets, loaders, packing, processors
 - **Utilities**: Metrics (GPU-accelerated), checkpointing, logging, KL controller
 - **PEFT**: LoRA/QLoRA integration with multiple initialization strategies
+- [ORPO, RLOO and REINFORCE trainers](examples/colab/readiness.md) and [GSM8K benchmark](examples/colab/ThinkRL_GSM8K_Algorithms.ipynb)
 - **vLLM Integration**: High-throughput generation client/worker
 
 ### 🚧 In Development
-- **Training loops**. ORPO and RLOO stop at initialization. REINFORCE has an
-  optimizer step and no dedicated trainer. REINFORCE++ has its own trainer.
 - **CoT/ToT Trainers**: Chain-of-Thought and Tree-of-Thought training modules
 - **Multimodal Training**: PAPO implementation for vision-language models
 - **Complete Examples**: End-to-end training scripts

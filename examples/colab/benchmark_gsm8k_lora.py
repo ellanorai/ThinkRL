@@ -1,0 +1,379 @@
+"""GSM8K LoRA benchmark for Google Colab T4 using lm-eval HFLM."""
+
+import argparse
+from decimal import Decimal, InvalidOperation
+import gc
+import hashlib
+from importlib.metadata import version
+import json
+import os
+from pathlib import Path
+import random
+import re
+import time
+import unicodedata
+
+
+DATA_REVISION = "740312add88f781978c0658806c59bc2815b9866"
+SYSTEM_PROMPT = (
+    "You are a helpful math assistant. Solve the problem step by step, "
+    "then put the final numeric answer on the last line after #### (for example: #### 42)."
+)
+
+
+def norm_key(text):
+    return " ".join(re.findall(r"\w+", unicodedata.normalize("NFKC", text).casefold()))
+
+
+def parse_decimal(raw):
+    cleaned = raw.strip().replace(",", "").replace("$", "").rstrip(".")
+    cleaned = cleaned.replace("%", "").strip()
+    if not cleaned:
+        return None
+    try:
+        return Decimal(cleaned)
+    except InvalidOperation:
+        return None
+
+
+def extract_answer(text):
+    """Return (value_str_or_None, used_hash_format)."""
+    hash_matches = re.findall(r"####\s*([+-]?\$?[\d,]+(?:\.\d+)?)", text)
+    if hash_matches:
+        val = parse_decimal(hash_matches[-1])
+        return (str(val) if val is not None else None), True
+    boxed_matches = re.findall(r"\\boxed\{([^{}]+)\}", text)
+    if boxed_matches:
+        val = parse_decimal(boxed_matches[-1])
+        if val is not None:
+            return str(val), False
+    nums = re.findall(r"[+-]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", text)
+    if nums:
+        val = parse_decimal(nums[-1])
+        if val is not None:
+            return str(val), False
+    return None, False
+
+
+def grade(response, target, strict=False):
+    if strict:
+        line = response.strip().split("\n")[-1].strip()
+        found = re.fullmatch(r"####\s*\$?([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\.?", line)
+        if not found:
+            return 0, 0
+        return int(Decimal(found.group(1).replace(",", "")) == Decimal(target)), 1
+    pred, has_format = extract_answer(response)
+    try:
+        correct = pred is not None and Decimal(pred) == Decimal(target)
+    except InvalidOperation:
+        correct = False
+    return int(correct), int(has_format)
+
+
+def gold_answer(row):
+    _, sep, ans = row["answer"].rpartition("####")
+    if not sep:
+        raise ValueError("Missing GSM8K #### answer")
+    val = parse_decimal(ans)
+    if val is None:
+        raise ValueError(f"Could not parse gold answer: {ans!r}")
+    return str(val)
+
+
+def format_prompt(tokenizer, question):
+    user_msg = f"Problem: {question}\n\nShow your reasoning clearly and end with: #### <number>"
+    if getattr(tokenizer, "chat_template", None):
+        return tokenizer.apply_chat_template(
+            [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_msg},
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+    return f"{SYSTEM_PROMPT}\n\n{user_msg}\n\nSolution:"
+
+
+def select_rows(train, test, train_size, eval_size, seed):
+    held = {norm_key(r["question"]) for r in test}
+    pool = {}
+    for i, r in enumerate(train):
+        pool.setdefault(norm_key(r["question"]), i)
+    eligible = [i for q, i in pool.items() if q not in held]
+    rng = random.Random(seed)
+    return {
+        "train": rng.sample(eligible, min(train_size, len(eligible))),
+        "test": sorted(rng.sample(range(len(test)), min(eval_size, len(test)))),
+        "excluded_overlap_keys": len(held.intersection(pool)),
+    }
+
+
+def main():
+    from gsm8k_trainers import METHODS, fit
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--algorithm", choices=METHODS, default="dr_grpo")
+    parser.add_argument("--scoring", choices=["legacy", "strict"], default="strict")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--model", type=str, default="Qwen/Qwen2.5-0.5B-Instruct")
+    parser.add_argument("--train-size", type=int, default=512)
+    parser.add_argument("--eval-size", type=int, default=250)
+    parser.add_argument("--group-size", type=int, default=4)
+    parser.add_argument("--max-new-tokens", type=int, default=256)
+    parser.add_argument("--eval-batch-size", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=2e-5)
+    parser.add_argument("--lora-r", type=int, default=16)
+    parser.add_argument("--lora-alpha", type=int, default=32)
+    parser.add_argument("--inspect-every", type=int, default=32)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+    if (
+        min(args.train_size, args.eval_size, args.max_new_tokens, args.eval_batch_size, args.lora_r, args.lr) <= 0
+        or args.group_size < 2
+    ):
+        parser.error("Use positive settings and group size >= 2")
+    name = args.algorithm
+    strict = args.scoring == "strict"
+
+    from huggingface_hub import hf_hub_download
+    from lm_eval.api.instance import Instance
+    from lm_eval.models.huggingface import HFLM
+    import pyarrow.parquet as pq
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig, set_seed
+
+    from peft import LoraConfig, get_peft_model
+
+    assert torch.cuda.is_available(), "Select a GPU runtime (T4)"
+    device = "cuda"
+    set_seed(args.seed)
+    out = args.output
+    out.mkdir(parents=True, exist_ok=False)
+
+    def read_split(split):
+        path = hf_hub_download(
+            "openai/gsm8k",
+            f"main/{split}-00000-of-00001.parquet",
+            repo_type="dataset",
+            revision=DATA_REVISION,
+        )
+        return pq.read_table(path).to_pylist()
+
+    train_all, test_all = read_split("train"), read_split("test")
+    rows = select_rows(train_all, test_all, args.train_size, args.eval_size, args.seed)
+    print(
+        f"Selected {len(rows['train'])} train, {len(rows['test'])} test (excluded {rows['excluded_overlap_keys']} overlapping keys)",
+        flush=True,
+    )
+
+    tok = AutoTokenizer.from_pretrained(args.model)
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
+    tok.padding_side = "left"
+    tok.model_input_names = ["input_ids", "attention_mask"]
+
+    eval_prompts = [format_prompt(tok, test_all[i]["question"]) for i in rows["test"]]
+    eval_targets = [gold_answer(test_all[i]) for i in rows["test"]]
+    prompt_sha = hashlib.sha256(json.dumps(eval_prompts).encode()).hexdigest()
+
+    def evaluate(model, label):
+        t0 = time.time()
+        model.eval()
+        backend = HFLM(pretrained=model, tokenizer=tok, batch_size=args.eval_batch_size, device=device)
+        requests = [
+            Instance(
+                request_type="generate_until",
+                doc={},
+                arguments=(
+                    p,
+                    {
+                        "until": [tok.eos_token] if tok.eos_token else [],
+                        "max_gen_toks": args.max_new_tokens,
+                        "do_sample": False,
+                        "temperature": 0.0,
+                    },
+                ),
+                idx=i,
+                metadata=("gsm8k_cot", i, 1),
+            )
+            for i, p in enumerate(eval_prompts)
+        ]
+        answers = backend.generate_until(requests)
+        hits, formatted, char_lens = [], 0, []
+        for idx, ans, tgt in zip(rows["test"], answers, eval_targets, strict=True):
+            c, f = grade(ans, tgt, strict)
+            if c:
+                hits.append(idx)
+            formatted += f
+            char_lens.append(len(ans))
+        elapsed = round(time.time() - t0, 1)
+        res = {
+            "correct": len(hits),
+            "total": len(eval_prompts),
+            "accuracy": len(hits) / len(eval_prompts),
+            "format_rate": formatted / len(eval_prompts),
+            "avg_chars": round(sum(char_lens) / len(char_lens), 1),
+            "eval_seconds": elapsed,
+            "correct_rows": hits,
+        }
+        print(
+            f"[{label}] acc={res['accuracy']:.2%} ({res['correct']}/{res['total']}), format={res['format_rate']:.2%}, avg_chars={res['avg_chars']}, time={elapsed}s",
+            flush=True,
+        )
+        return res
+
+    report = {
+        "model": args.model,
+        "algorithm": name,
+        "scoring": args.scoring,
+        "dataset": "openai/gsm8k",
+        "data_revision": DATA_REVISION,
+        "seed": args.seed,
+        "thinkrl_revision": os.getenv("THINKRL_REVISION"),
+        "gpu": torch.cuda.get_device_name(),
+        "versions": {p: version(p) for p in ("lm_eval", "torch", "transformers", "peft", "datasets")},
+        "protocol": f"lm_eval HFLM generate_until, greedy CoT, max_new_tokens={args.max_new_tokens}",
+        "prompt_sha256": prompt_sha,
+        "rows": rows,
+        "hyperparams": {
+            "train_size": len(rows["train"]),
+            "eval_size": len(rows["test"]),
+            "group_size": args.group_size,
+            "max_new_tokens": args.max_new_tokens,
+            "learning_rate": args.lr,
+            "lora_r": args.lora_r,
+            "lora_alpha": args.lora_alpha,
+        },
+    }
+
+    print(f"Loading {args.model} in float16...", flush=True)
+    base_model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.float16).to(device)
+    report["base"] = evaluate(base_model, "BASE")
+    (out / "base.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
+
+    # Attach LoRA adapters (trainable weights stay fp32 for stable AdamW updates on T4)
+    lora_cfg = LoraConfig(
+        r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        lora_dropout=0.05 if name == "dr_grpo" and not strict else 0.0,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    )
+    model = get_peft_model(base_model, lora_cfg)
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total_p = sum(p.numel() for p in model.parameters())
+    print(f"LoRA trainable params: {trainable:,} / {total_p:,} ({100 * trainable / total_p:.2f}%)", flush=True)
+    report["hyperparams"]["trainable_params"] = trainable
+    report["hyperparams"]["total_params"] = total_p
+
+    dataset = []
+    for i in rows["train"]:
+        p = format_prompt(tok, train_all[i]["question"])
+        ids = torch.tensor(tok.encode(p, add_special_tokens=False))
+        dataset.append(
+            {
+                "input_ids": ids,
+                "attention_mask": torch.ones_like(ids),
+                "prompt_text": p,
+                "target": gold_answer(train_all[i]),
+            }
+        )
+
+    stats = {"hits": 0, "formatted": 0, "samples": 0, "mixed_groups": 0, "groups": 0, "reward_sum": 0.0}
+
+    def reward_fn(prompts, completions, targets):
+        scores = []
+        for comp, tgt in zip(completions, targets, strict=True):
+            c, f = grade(comp, tgt, strict)
+            r = float(c) + (0.0 if strict or name == "prime" else 0.1) * float(f)
+            stats["hits"] += c
+            stats["formatted"] += f
+            stats["samples"] += 1
+            stats["reward_sum"] += r
+            scores.append(r)
+        stats["groups"] += 1
+        if min(scores) != max(scores):
+            stats["mixed_groups"] += 1
+        return torch.tensor(scores, dtype=torch.float32)
+
+    lora_snapshot = {n: p.detach().float().cpu().clone() for n, p in model.named_parameters() if p.requires_grad}
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.0, foreach=False)
+    legacy_dr = name == "dr_grpo" and not strict
+    gen_cfg = GenerationConfig(
+        max_new_tokens=args.max_new_tokens,
+        num_return_sequences=args.group_size,
+        temperature=0.8 if legacy_dr else 1.0,
+        top_k=50 if legacy_dr else 0,
+        top_p=0.95 if legacy_dr else 1.0,
+        do_sample=True,
+        pad_token_id=tok.pad_token_id,
+        eos_token_id=tok.eos_token_id,
+    )
+
+    torch.cuda.reset_peak_memory_stats()
+    t_train = time.time()
+    model.config.use_cache = True
+    updates = []
+    handle = optimizer.register_step_post_hook(lambda *_: updates.append(1))
+    fit(args, model, tok, dataset, [train_all[i]["answer"] for i in rows["train"]], reward_fn, optimizer, gen_cfg)
+    handle.remove()
+    train_seconds = round(time.time() - t_train, 1)
+    peak_mib = round(torch.cuda.max_memory_allocated() / 1024**2)
+
+    # Verify trainable LoRA parameters updated and remained finite
+    max_delta = 0.0
+    for n, p in model.named_parameters():
+        if p.requires_grad:
+            if not torch.isfinite(p).all().item():
+                raise RuntimeError(f"Non-finite LoRA parameter: {n}")
+            d = (p.detach().float().cpu() - lora_snapshot[n]).abs().max().item()
+            max_delta = max(max_delta, d)
+    del lora_snapshot
+
+    stats.update(
+        {
+            "steps": len(updates),
+            "train_seconds": train_seconds,
+            "peak_allocated_mib": peak_mib,
+            "max_lora_weight_delta": max_delta,
+            "weights_changed": max_delta > 0,
+            "train_accuracy": stats["hits"] / max(1, stats["samples"]),
+            "train_format_rate": stats["formatted"] / max(1, stats["samples"]),
+            "mixed_group_rate": stats["mixed_groups"] / max(1, stats["groups"]),
+            "mean_reward": stats["reward_sum"] / max(1, stats["samples"]),
+        }
+    )
+    if not stats["samples"]:
+        stats = {
+            k: stats[k]
+            for k in ("steps", "train_seconds", "peak_allocated_mib", "max_lora_weight_delta", "weights_changed")
+        }
+    if not max_delta:
+        print("WARNING: no LoRA update. Treat this run as an unchanged model.")
+    print("Training summary:", json.dumps(stats, indent=2), flush=True)
+    report["training"] = stats
+
+    # Save LoRA adapter separately and merge into base weights for clean lm_eval
+    adapter_dir = out / "lora_adapter"
+    model.save_pretrained(adapter_dir)
+    merged = model.merge_and_unload(safe_merge=True)
+    checkpoint_dir = out / "checkpoint"
+    merged.save_pretrained(checkpoint_dir)
+    tok.save_pretrained(checkpoint_dir)
+    del model, optimizer, trainable_params
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    report[name] = evaluate(merged, name)
+    report["delta_percentage_points"] = {
+        "accuracy": round(100 * (report[name]["accuracy"] - report["base"]["accuracy"]), 2),
+        "format_rate": round(100 * (report[name]["format_rate"] - report["base"]["format_rate"]), 2),
+    }
+    (out / "results.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf8")
+    print("Delta (pp):", report["delta_percentage_points"], flush=True)
+
+
+if __name__ == "__main__":
+    main()

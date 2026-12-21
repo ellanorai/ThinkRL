@@ -617,9 +617,12 @@ if TYPER_AVAILABLE:
     from thinkrl.cli.gspo import gspo as gspo_cmd
     from thinkrl.cli.ipo import ipo as ipo_cmd
     from thinkrl.cli.kto import kto_cmd
+    from thinkrl.cli.orpo import orpo as orpo_cmd
     from thinkrl.cli.papo import papo as papo_cmd
     from thinkrl.cli.ppo import ppo as ppo_cmd
     from thinkrl.cli.prime import prime as prime_cmd
+    from thinkrl.cli.reinforce import reinforce as reinforce_cmd
+    from thinkrl.cli.rloo import rloo as rloo_cmd
     from thinkrl.cli.star import star as star_cmd
     from thinkrl.cli.vapo import vapo as vapo_cmd
 
@@ -634,6 +637,9 @@ if TYPER_AVAILABLE:
     app.command(name="copo")(copo_cmd)
     app.command(name="dr-grpo")(dr_grpo_cmd)
     app.command(name="papo")(papo_cmd)
+    app.command(name="orpo")(orpo_cmd)
+    app.command(name="reinforce")(reinforce_cmd)
+    app.command(name="rloo")(rloo_cmd)
     app.command(name="star")(star_cmd)
     app.command(name="kto")(kto_cmd)
 
@@ -743,44 +749,6 @@ if TYPER_AVAILABLE:
         trainer.train()
         trainer.save_model()
         typer.echo("Training complete.")
-
-    @app.command()
-    def orpo(
-        model: Annotated[str, Option("--model", "-m", help="Model name or path")],
-        dataset: Annotated[str, Option("--dataset", "-d", help="Preference dataset name or path")],
-        output_dir: Annotated[Path, Option("--output-dir", "-o", help="Output directory")] = Path("./orpo_output"),
-        beta: Annotated[float, Option("--beta", help="ORPO beta parameter (odds ratio weight)")] = 0.1,
-        learning_rate: Annotated[float, Option("--learning-rate", "--lr", help="Learning rate")] = 1e-5,
-        num_train_epochs: Annotated[
-            int, Option("--num-train-epochs", "--epochs", help="Number of training epochs")
-        ] = 1,
-        per_device_train_batch_size: Annotated[int, Option("--batch-size", "-b", help="Per-device batch size")] = 4,
-        lora_r: Annotated[int | None, Option("--lora-r", help="LoRA rank (enables LoRA if set)")] = None,
-        bf16: Annotated[bool, Option("--bf16/--no-bf16", help="Use bfloat16 precision")] = True,
-    ):
-        """
-        Odds Ratio Preference Optimization (ORPO).
-
-        No reference model needed - combines SFT and preference optimization.
-
-        Example:
-            thinkrl orpo --model meta-llama/Llama-3.1-8B --dataset argilla/dpo-mix-7k
-        """
-        typer.echo("=" * 60)
-        typer.echo("ThinkRL Odds Ratio Preference Optimization (ORPO)")
-        typer.echo("=" * 60)
-        typer.echo(f"Model: {model}")
-        typer.echo(f"Dataset: {dataset}")
-        typer.echo(f"Output: {output_dir}")
-        typer.echo(f"Beta: {beta}")
-        typer.echo(f"Learning rate: {learning_rate}")
-        typer.echo(f"Epochs: {num_train_epochs}")
-        typer.echo(f"Batch size: {per_device_train_batch_size}")
-        typer.echo(f"LoRA rank: {lora_r if lora_r else 'Disabled'}")
-        typer.echo(f"BF16: {bf16}")
-        typer.echo()
-
-        _not_implemented("orpo", 76)
 
     @app.command()
     def reinforce_pp(

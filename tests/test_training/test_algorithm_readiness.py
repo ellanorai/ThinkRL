@@ -20,16 +20,21 @@ from thinkrl.training.grpo_trainer import GRPOTrainer
 from thinkrl.training.gspo_trainer import GSPOTrainer
 from thinkrl.training.ipo_trainer import IPOTrainer
 from thinkrl.training.kto_trainer import KTOTrainer
+from thinkrl.training.orpo_trainer import ORPOTrainer
 from thinkrl.training.papo_trainer import PAPOTrainer
 from thinkrl.training.ppo_trainer import PPOTrainer
 from thinkrl.training.prime_trainer import PRIMETrainer
 from thinkrl.training.reinforce_pp_trainer import ReinforcePPTrainer
+from thinkrl.training.reinforce_trainer import REINFORCETrainer
+from thinkrl.training.rloo_trainer import RLOOTrainer
 from thinkrl.training.rm_trainer import RMTrainer
 from thinkrl.training.star_trainer import STaRTrainer
 from thinkrl.training.vapo_trainer import VAPOTrainer
 
 
 ONLINE = {
+    "rloo": RLOOTrainer,
+    "reinforce": REINFORCETrainer,
     "grpo": GRPOTrainer,
     "dr_grpo": DrGRPOTrainer,
     "ppo": PPOTrainer,
@@ -41,11 +46,11 @@ ONLINE = {
     "kto": KTOTrainer,
     "reinforce_pp": ReinforcePPTrainer,
 }
-SUPPORTED = [*ONLINE, "dpo", "ipo", "copo", "reinforce", "star"]
+SUPPORTED = [*ONLINE, "dpo", "ipo", "copo", "orpo", "star"]
 
 
 def test_registry_coverage():
-    assert set(ALGORITHMS.values()) == {ALGORITHMS[n] for n in [*SUPPORTED, "orpo", "rloo"]}
+    assert set(ALGORITHMS.values()) == {ALGORITHMS[n] for n in SUPPORTED}
 
 
 def feedback(prompts, completions, **kwargs):
@@ -102,6 +107,8 @@ def test_policy_update(name, device, tmp_path):
             config.group_size = 2
         if name == "reinforce_pp":
             config.gradient_accumulation_steps = 4
+        if name == "rloo":
+            config.num_samples = 2
         if name == "prime":
             config.num_generations_per_prompt = 2
         extra = {"value_model": Critic(GPT2Model(cfg))} if name in ("ppo", "vapo") else {}
@@ -124,9 +131,11 @@ def test_policy_update(name, device, tmp_path):
         trainer.train(steps=1, batch_size=2)
         if auxiliary is not None:
             assert any(not torch.equal(a, b) for a, b in zip(old_aux, auxiliary.parameters(), strict=True))
-    elif name in ("dpo", "ipo"):
+    elif name in ("dpo", "ipo", "orpo"):
         common = dict(tokenizer=tok, train_dataset=pairs, device=device)
-        if name == "ipo":
+        if name == "orpo":
+            trainer = ORPOTrainer(model=model, **common)
+        elif name == "ipo":
             trainer = IPOTrainer(model=model, ref_model=ref, **common)
         else:
             trainer = DPOTrainer(algorithm=ALGORITHMS[name](model, ref), **common)
@@ -159,19 +168,6 @@ def test_policy_update(name, device, tmp_path):
             config=CONFIGS[name](base_training_steps=1, train_batch_size=1),
             generation_config=GenerationConfig(max_new_tokens=4, do_sample=True, pad_token_id=0, eos_token_id=1),
         ).train(iterations=1)
-    else:
-        # REINFORCE has no dedicated trainer.
-        ids = torch.tensor([[2, 3, 4, 5], [2, 3, 6, 7]], device=device)
-        labels = ids.clone()
-        labels[:, :2] = -100
-        ALGORITHMS[name](model, ref).training_step(
-            dict(
-                input_ids=ids,
-                attention_mask=torch.ones_like(ids),
-                labels=labels,
-                rewards=torch.tensor([0.0, 1.0], device=device),
-            )
-        )
     after = model.model.transformer.wte.weight
     assert after.device.type == device
     assert all(torch.isfinite(p).all() for p in model.parameters())

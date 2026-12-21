@@ -1,38 +1,24 @@
-"""ORPO and RLOO are registered and exported as though they were available (#76).
-
-Both carry `TODO: Implement algorithm` and raise from `__init__` itself, and their
-create_* factories exist only to raise. Anyone reading `ALGORITHMS` or the package
-namespace sees sixteen algorithms, two of which cannot be constructed.
-
-KTO moved off this list once `feat/kto-clean` (#86) landed with a real, non-stub
-`KTOAlgorithm.__init__`.
-"""
+"""Verify lookup of implemented algorithms and rejection of placeholders."""
 
 import pytest
 
 from thinkrl.algorithms import ALGORITHMS, get_algorithm, is_stub, list_algorithms
 
 
-STUBS = {"orpo", "rloo"}
+def test_all_registered_algorithms_are_available():
+    assert all(not is_stub(cls) and get_algorithm(name) is cls for name, cls in ALGORITHMS.items())
+    assert set(list_algorithms(include_stubs=False)) == set(ALGORITHMS)
 
 
-def test_the_three_stubs_are_identified():
-    detected = {name for name, cls in ALGORITHMS.items() if is_stub(cls)}
+def test_placeholder_is_still_rejected(monkeypatch):
+    class Placeholder:
+        def __init__(self):
+            raise NotImplementedError
 
-    assert detected == STUBS
-
-
-@pytest.mark.parametrize("name", sorted(STUBS))
-def test_get_algorithm_refuses_a_stub_at_lookup(name):
-    """Rejected here rather than several frames later inside __init__."""
+    monkeypatch.setitem(ALGORITHMS, "placeholder", Placeholder)
     with pytest.raises(NotImplementedError, match="registered but not implemented"):
-        get_algorithm(name)
-
-
-@pytest.mark.parametrize("name", sorted(STUBS))
-def test_the_refusal_points_at_what_does_work(name):
-    with pytest.raises(NotImplementedError, match="grpo"):
-        get_algorithm(name)
+        get_algorithm("placeholder")
+    assert "placeholder" not in list_algorithms(include_stubs=False)
 
 
 def test_get_algorithm_still_returns_implemented_algorithms():
@@ -46,11 +32,6 @@ def test_unknown_names_still_raise_value_error():
     """A typo and an unimplemented algorithm are different failures."""
     with pytest.raises(ValueError, match="Unknown algorithm"):
         get_algorithm("not_an_algorithm")
-
-
-def test_list_algorithms_can_exclude_the_stubs():
-    assert STUBS.issubset(set(list_algorithms()))
-    assert not STUBS & set(list_algorithms(include_stubs=False))
 
 
 def test_the_cli_uses_this_definition_rather_than_its_own():

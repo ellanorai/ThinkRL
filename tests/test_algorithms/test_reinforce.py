@@ -41,9 +41,9 @@ class TestREINFORCEConfig:
         config = REINFORCEConfig()
 
         assert config.learning_rate == 1e-5
-        assert config.baseline_type == "moving_average"
+        assert config.baseline_type == "none"
         assert config.baseline_momentum == 0.99
-        assert config.entropy_coeff == 0.01
+        assert config.entropy_coeff == 0.0
         assert config.kl_coeff == 0.0
         assert config.gamma == 1.0
 

@@ -41,7 +41,7 @@ def build():
             "source": [
                 "# SmolLM2-135M with ThinkRL IPO and Dr.GRPO\n",
                 "Select a GPU runtime. Run all cells. The notebook includes the local ThinkRL source. ",
-                "The first cell installs packages in a separate environment. The model and data are public.\n\n",
+                "The first cell installs packages with the Colab Python interpreter. The model and data are public.\n\n",
                 "The default run uses 128 training pairs and 100 validation questions from HellaSwag. ",
                 "All three evaluations use the same questions and zero examples in the prompt. ",
                 "Use this small run to check the training process. ",
@@ -54,8 +54,7 @@ from pathlib import Path
 
 root = Path(tempfile.mkdtemp(dir="/content", prefix="thinkrl-"))
 subprocess.run(["nvidia-smi", "-L"], check=True)
-python = str(root / "env/bin/python")
-subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(root / "env")], check=True)
+python = sys.executable
 payload = """
             + repr(payload)
             + """

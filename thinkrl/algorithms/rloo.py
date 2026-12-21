@@ -1,105 +1,99 @@
-"""
-ThinkRL RLOO Algorithm
-======================
+"""Sequence-level RLOO. Ahmadian et al. (2024), section 2.3, arXiv:2402.14740."""
 
-RLOO (REINFORCE Leave-One-Out) uses leave-one-out baseline estimation
-for variance reduction in policy gradient methods.
-
-Key features:
-- Per-token KL reward
-- PPO-clip loss
-- Leave-one-out baseline for variance reduction
-- No critic network required
-
-Reference:
-- RLOO: Reinforce Leave One Out
-- OpenRLHF and verl implementations
-
-Author: EllanorAI
-"""
-
-from __future__ import annotations
-
+import copy
 from dataclasses import dataclass
-from typing import Any
+
+import torch
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
+from thinkrl.algorithms.policy_update import PolicyUpdate
 
 
 @dataclass
 class RLOOConfig:
-    """Configuration for RLOO algorithm."""
-
-    # Learning rate
     learning_rate: float = 1e-6
-
-    # Clipping
-    epsilon: float = 0.2
-
-    # KL penalty (per-token)
-    kl_coeff: float = 0.1
-    per_token_kl: bool = True
-
-    # Entropy
-    entropy_coeff: float = 0.01
-
-    # Leave-one-out
-    num_samples: int = 4  # Number of samples for LOO baseline
-
-    # Training
-    n_epochs: int = 1
-    batch_size: int = 64
+    kl_coeff: float = 0.05
+    num_samples: int = 4
+    batch_size: int = 1
     gradient_accumulation_steps: int = 1
-
-    # Normalization
-    normalize_advantages: bool = True
-
-    # Gradient clipping
     clip_grad_norm: float = 1.0
+
+    def __post_init__(self):
+        if self.num_samples < 2:
+            raise ValueError("RLOO requires at least two samples per prompt")
+        if self.kl_coeff < 0 or self.learning_rate <= 0 or self.batch_size < 1:
+            raise ValueError("Invalid KL coefficient, learning rate or batch size")
 
 
 class RLOOAlgorithm(BaseRLHFAlgorithm):
-    """
-    RLOO (REINFORCE Leave-One-Out) Algorithm.
+    """One on-policy update per rollout. The complete answer is one action."""
 
-    Uses leave-one-out baseline estimation where the baseline for each
-    sample is the mean reward of all other samples from the same prompt.
+    def __init__(self, policy_model, config=None, ref_model=None, optimizer=None, **kwargs):
+        cfg = config or RLOOConfig()
+        if cfg.kl_coeff and ref_model is None:
+            ref_model = copy.deepcopy(policy_model)
+        if ref_model is policy_model:
+            raise ValueError("The frozen reference must be separate from the policy")
+        if ref_model is not None:
+            ref_model.eval().requires_grad_(False)
+        super().__init__(
+            policy_model,
+            ref_model=ref_model,
+            optimizer=optimizer,
+            learning_rate=cfg.learning_rate,
+            kl_coeff=cfg.kl_coeff,
+            clip_grad_norm=cfg.clip_grad_norm,
+            **kwargs,
+        )
+        self.config = cfg
+        if optimizer is None:
+            self.optimizer.param_groups[0]["weight_decay"] = 0.0
+        self.update = PolicyUpdate(policy_model, self.optimizer, cfg.gradient_accumulation_steps, cfg.clip_grad_norm)
 
-    TODO: Implement algorithm
-    """
+    def compute_loo_baseline(self, rewards):
+        k = self.config.num_samples
+        if rewards.ndim != 1 or not rewards.numel() or rewards.numel() % k:
+            raise ValueError("Expected complete prompt-major groups of scalar rewards")
+        grouped = rewards.view(-1, k)
+        return ((grouped.sum(1, keepdim=True) - grouped) / (k - 1)).flatten()
 
-    def __init__(
-        self,
-        policy_model,
-        config: RLOOConfig | None = None,
-        **kwargs,
-    ):
-        raise NotImplementedError("RLOO algorithm not yet implemented")
+    def compute_loss(self, batch):
+        labels = batch["labels"].masked_fill(batch["attention_mask"] == 0, -100)
+        if not (labels[:, 1:] != -100).any(1).all():
+            raise ValueError("Every sample needs a completion token")
+        rewards = batch["rewards"].detach().float()
+        if rewards.shape != (labels.size(0),) or not torch.isfinite(rewards).all():
+            raise ValueError("Expected one finite reward per completion")
 
-    def compute_loo_baseline(self, rewards: Any) -> Any:
-        """Compute leave-one-out baseline."""
-        raise NotImplementedError
+        def logp(model):
+            out = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
+            return self.get_log_probs(out, labels).float().sum(1)
 
-    def compute_loss(self, batch: dict[str, Any]) -> dict[str, Any]:
-        """Compute RLOO loss with per-token KL."""
-        raise NotImplementedError
+        # Keep dropout disabled during both sampling and scoring. Gradients remain enabled.
+        self.policy_model.eval()
+        log_probs = logp(self.policy_model)
+        with torch.no_grad():
+            kl = log_probs - logp(self.ref_model) if self.config.kl_coeff else torch.zeros_like(rewards)
+            returns = rewards - self.config.kl_coeff * kl
+            advantages = returns - self.compute_loo_baseline(returns)
+        return {
+            "loss": -(log_probs * advantages).mean(),
+            "reward_mean": rewards.mean(),
+            "sampled_kl": kl.mean(),
+            "advantage_abs": advantages.abs().mean(),
+        }
 
-    def training_step(self, batch: dict[str, Any]) -> dict[str, Any]:
-        """Perform a single training step."""
-        raise NotImplementedError
+    def training_step(self, batch):
+        result = self.compute_loss(batch)
+        norm = self.update.backward(result["loss"])
+        return {**{k: v.item() for k, v in result.items()}, "grad_norm": norm}
 
-    def train_on_rollout(self, rollout: dict[str, Any]) -> dict[str, Any]:
-        """Train on collected rollout data."""
-        raise NotImplementedError
+    def train_on_rollout(self, rollout):
+        return [self.training_step(rollout)]
 
 
-def create_rloo(
-    policy_model,
-    config: RLOOConfig | None = None,
-    **kwargs,
-) -> RLOOAlgorithm:
-    """Factory function to create RLOO algorithm."""
-    return RLOOAlgorithm(policy_model, config, **kwargs)
+def create_rloo(policy_model, config: RLOOConfig | None = None, **kwargs) -> RLOOAlgorithm:
+    return RLOOAlgorithm(policy_model, config=config, **kwargs)
 
 
 __all__ = ["RLOOConfig", "RLOOAlgorithm", "create_rloo"]

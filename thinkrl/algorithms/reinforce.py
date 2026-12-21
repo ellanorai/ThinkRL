@@ -6,7 +6,7 @@ Classic REINFORCE (Monte Carlo Policy Gradient) algorithm for LLMs.
 
 REINFORCE is the simplest policy gradient method:
 - No value function (critic-free)
-- Uses full episode returns as baseline
+- Uses the episode return to weight each sampled action (Williams, 1992)
 - High variance but unbiased gradients
 
 Use cases:
@@ -24,7 +24,7 @@ import torch.nn as nn
 from torch.optim import Optimizer
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
-from thinkrl.models.loss import EntropyLoss, ReinforceLoss
+from thinkrl.models.loss import EntropyLoss
 from thinkrl.utils.logging import get_logger
 
 
@@ -38,16 +38,16 @@ class REINFORCEConfig:
     learning_rate: float = 1e-5
 
     # Baseline options
-    baseline_type: str = "moving_average"  # "none", "moving_average", "batch_mean"
+    baseline_type: str = "none"  # "none", "moving_average", "batch_mean"
     baseline_momentum: float = 0.99  # For moving average baseline
 
     # Regularization
-    entropy_coeff: float = 0.01  # Entropy bonus coefficient
+    entropy_coeff: float = 0.0  # Entropy bonus coefficient
     kl_coeff: float = 0.0  # KL penalty coefficient (0 = disabled)
 
     # Training stability
     clip_grad_norm: float = 1.0
-    normalize_returns: bool = True
+    normalize_returns: bool = False
 
     # Discount factor (usually 1.0 for episodic LLM tasks)
     gamma: float = 1.0
@@ -96,18 +96,17 @@ class REINFORCEAlgorithm(BaseRLHFAlgorithm):
         )
 
         self.config: REINFORCEConfig = config
+        if optimizer is None:
+            self.optimizer.param_groups[0]["weight_decay"] = 0.0
 
         # Moving average baseline state
         self._baseline_mean: float = 0.0
         self._baseline_initialized: bool = False
 
         # Initialize Loss Functions
-        self.loss_fn = ReinforceLoss()
         self.entropy_loss_fn = EntropyLoss(coef=config.entropy_coeff)
 
-        logger.info(
-            f"Initialized REINFORCE (baseline={config.baseline_type}, " f"entropy_coeff={config.entropy_coeff})"
-        )
+        logger.info(f"Initialized REINFORCE (baseline={config.baseline_type}, entropy_coeff={config.entropy_coeff})")
 
     def compute_returns(
         self,
@@ -204,36 +203,29 @@ class REINFORCEAlgorithm(BaseRLHFAlgorithm):
         device = input_ids.device
 
         # Forward pass
-        self.policy_model.train()
+        self.policy_model.eval()
         outputs = self.policy_model(input_ids=input_ids, attention_mask=attention_mask)
         log_probs = self.get_log_probs(outputs, labels)
 
         # Compute returns
         returns = self.compute_returns(rewards, attention_mask)
 
-        # Compute baseline
-        baseline = self.compute_baseline(returns)
+        # A moving baseline must be independent of the current action (Williams, 1992).
+        if self.config.baseline_type == "moving_average":
+            baseline = returns.new_tensor(self._baseline_mean)
+            self.compute_baseline(returns)
+        else:
+            baseline = self.compute_baseline(returns)
 
-        # Normalize returns if configured
-        if self.config.normalize_returns and returns.numel() > 1:
-            returns = (returns - returns.mean()) / (returns.std() + 1e-8)
-
-        # Compute advantages (returns - baseline)
-        advantages = returns - baseline
-
-        # Token mask (only compute loss on response tokens)
-        token_mask = labels != -100
-
-        # Expand advantages to token level if needed
+        advantages = (returns - baseline).detach()
+        if self.config.normalize_returns and advantages.numel() > 1:
+            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        token_mask = (labels != -100) & attention_mask.bool()
+        token_mask[:, 0] = False
         if advantages.dim() == 1:
             advantages = advantages.unsqueeze(1).expand_as(log_probs)
-
-        # Policy gradient loss: -log(pi) * A
-        policy_loss = self.loss_fn(
-            log_probs=log_probs,
-            advantages=advantages,
-            action_mask=token_mask,
-        )
+        # Sum over actions in an episode. Average over independent episodes.
+        policy_loss = -(log_probs * advantages * token_mask).sum(1).mean()
 
         # Entropy bonus (encourages exploration), skipped entirely when the
         # coefficient is 0 -- EntropyLoss computes softmax unconditionally
@@ -252,7 +244,7 @@ class REINFORCEAlgorithm(BaseRLHFAlgorithm):
                 logits = full_output.logits
             else:
                 logits = outputs["logits"] if isinstance(outputs, dict) else outputs
-            entropy_loss = self.entropy_loss_fn(logits, action_mask=token_mask)
+            entropy_loss = self.entropy_loss_fn(logits[:, :-1], action_mask=token_mask[:, 1:])
         else:
             entropy_loss = torch.zeros((), device=device)
         # Note: EntropyLoss returns negative entropy (scalar loss), but we might want raw entropy for metric
@@ -326,14 +318,17 @@ class REINFORCEAlgorithm(BaseRLHFAlgorithm):
 
         return metrics
 
+    def train_on_rollout(self, rollout):
+        return [self.training_step(rollout)]
+
 
 def create_reinforce(
     policy_model: nn.Module,
     ref_model: nn.Module | None = None,
     optimizer: Optimizer | None = None,
     learning_rate: float = 1e-5,
-    baseline_type: str = "moving_average",
-    entropy_coeff: float = 0.01,
+    baseline_type: str = "none",
+    entropy_coeff: float = 0.0,
     config: REINFORCEConfig | None = None,
     **kwargs,
 ) -> REINFORCEAlgorithm:
@@ -363,7 +358,7 @@ def create_reinforce(
         )
 
     if optimizer is None:
-        optimizer = torch.optim.AdamW(policy_model.parameters(), lr=learning_rate)
+        optimizer = torch.optim.AdamW(policy_model.parameters(), lr=config.learning_rate, weight_decay=0)
 
     return REINFORCEAlgorithm(
         policy_model=policy_model,
