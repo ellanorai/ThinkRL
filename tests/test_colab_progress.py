@@ -38,11 +38,26 @@ with tqdm(total=250, desc="Training") as progress:
     progress.update(224)
 """
     run_live([sys.executable, "-c", script], cwd=tmp_path, env=os.environ)
-    assert [line for line in lines if line.startswith("Training")] == [
+    assert [line.split("  |  ")[0] for line in lines if line.startswith("Training")] == [
         "Training  0/250  0% done",
         "Training  25/250  10% done",
         "Training  26/250  10.4% done",
         "Training  250/250  100% done",
+    ]
+
+
+@pytest.mark.parametrize("phase,label", [("Training", "Training"), ("Running generate_until requests", "Evaluation")])
+def test_phase_times(tmp_path, capsys, phase, label):
+    script = f"""
+for n,seconds in [(0,0),(1,15),(1,17),(25,375),(250,3750)]:
+    print(f"THINKRL|{{n}}|250|{{seconds}}|{phase}")
+"""
+    run_live([sys.executable, "-c", script], cwd=tmp_path, env=os.environ)
+    assert capsys.readouterr().out.splitlines() == [
+        f"{label}  0/250  0% done  |  Elapsed 00:00:00  |  Est. remaining --:--:--",
+        f"{label}  1/250  0.4% done  |  Elapsed 00:00:15  |  Est. remaining 01:02:15",
+        f"{label}  25/250  10% done  |  Elapsed 00:06:15  |  Est. remaining 00:56:15",
+        f"{label}  250/250  100% done  |  Elapsed 01:02:30  |  Est. remaining 00:00:00",
     ]
 
 
