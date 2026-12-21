@@ -1,0 +1,40 @@
+{
+  "key": {
+    "version": 1,
+    "model": "Qwen/Qwen2.5-0.5B-Instruct",
+    "model_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+    "dataset": "openai/gsm8k",
+    "data_revision": "740312add88f781978c0658806c59bc2815b9866",
+    "rows": [
+      267,
+      330,
+      536,
+      875,
+      904,
+      1129,
+      1148,
+      1304
+    ],
+    "prompt_sha256": "abc3e6024cef078a42c3b715b577315e9adb563f7c562012f71c8d55a359b734",
+    "protocol": "lm_eval HFLM generate_until, greedy CoT, max_new_tokens=256",
+    "dtype": "float16",
+    "scoring": "strict",
+    "eval_batch_size": 4,
+    "transformers": "4.51.3",
+    "lm_eval": "0.4.9.2"
+  },
+  "base": {
+    "correct": 2,
+    "total": 8,
+    "accuracy": 0.25,
+    "format_rate": 0.25,
+    "avg_chars": 747.9,
+    "eval_seconds": 17.8,
+    "correct_rows": [
+      904,
+      1148
+    ]
+  },
+  "gpu": "NVIDIA GeForce RTX 3050 6GB Laptop GPU",
+  "torch": "2.7.1+cu126"
+}

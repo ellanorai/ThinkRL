@@ -36,3 +36,30 @@ def test_cot_grading_and_row_selection():
     train = [{"question": q} for q in ["X!", "y", "z"]]
     rows = runner["select_rows"](train, [{"question": "x"}], 2, 1, 42)
     assert sorted(rows["train"]) == [1, 2]
+
+
+def test_quick_is_subset_of_original_and_training_size_does_not_change_test():
+    import random
+
+    select_rows = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/colab/benchmark_gsm8k_lora.py"))[
+        "select_rows"
+    ]
+    train = [{"question": f"train {i}"} for i in range(750)]
+    test = [{"question": f"test {i}"} for i in range(300)]
+    rng = random.Random(42)
+    original_train = rng.sample(list(range(750)), 512)
+    original_test = sorted(rng.sample(range(300), 250))
+    quick = select_rows(train, test, 8, 8, 42)
+    assert quick["train"] == original_train[:8]
+    assert set(quick["test"]) <= set(original_test)
+    assert select_rows(train, test, 512, 250, 42)["test"] == original_test
+    assert select_rows(train, test, 32, 250, 42)["test"] == original_test
+
+
+def test_two_scores_from_same_completions():
+    summarize = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/colab/benchmark_gsm8k_lora.py"))[
+        "summarize"
+    ]
+    data = (["#### 12", "still calculating 23", "#### 10"], ["12", "23", "9"], [22, 3, 14])
+    assert summarize(*data, "strict", 1, "BASE")["correct_rows"] == [22]
+    assert summarize(*data, "legacy", 1, "BASE")["correct_rows"] == [22, 3]

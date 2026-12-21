@@ -101,11 +101,43 @@ def select_rows(train, test, train_size, eval_size, seed):
         pool.setdefault(norm_key(r["question"]), i)
     eligible = [i for q, i in pool.items() if q not in held]
     rng = random.Random(seed)
+    # Preserve the original 512/250 draw, including the generator state used for
+    # the test split. Smaller runs use a prefix of each random draw.
+    standard_train = rng.sample(eligible, min(512, len(eligible)))
+    selected = standard_train[:train_size]
+    if train_size > len(selected):
+        selected = random.Random(seed).sample(eligible, min(train_size, len(eligible)))
+    held_out = rng.sample(range(len(test)), min(max(250, eval_size), len(test)))
     return {
-        "train": rng.sample(eligible, min(train_size, len(eligible))),
-        "test": sorted(rng.sample(range(len(test)), min(eval_size, len(test)))),
+        "train": selected,
+        "test": sorted(held_out[:eval_size]),
         "excluded_overlap_keys": len(held.intersection(pool)),
     }
+
+
+def summarize(answers, eval_targets, indices, scoring, elapsed, label):
+    hits, formatted, char_lens = [], 0, []
+    for idx, ans, tgt in zip(indices, answers, eval_targets, strict=True):
+        c, f = grade(ans, tgt, scoring == "strict")
+        if c:
+            hits.append(idx)
+        formatted += f
+        char_lens.append(len(ans))
+
+    res = {
+        "correct": len(hits),
+        "total": len(answers),
+        "accuracy": len(hits) / len(answers),
+        "format_rate": formatted / len(answers),
+        "avg_chars": round(sum(char_lens) / len(char_lens), 1),
+        "eval_seconds": elapsed,
+        "correct_rows": hits,
+    }
+    print(
+        f"[{label} {scoring}] acc={res['accuracy']:.2%} ({res['correct']}/{res['total']}), format={res['format_rate']:.2%}, avg_chars={res['avg_chars']}, time={elapsed}s",
+        flush=True,
+    )
+    return res
 
 
 def main():
@@ -126,6 +158,12 @@ def main():
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--inspect-every", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--base-only", action="store_true", help="Evaluate without training")
+    parser.add_argument("--base-mode", choices=["auto", "session", "fresh"], default="auto")
+    parser.add_argument("--base-cache", type=Path, default=Path("outputs/base-cache"))
+    parser.add_argument(
+        "--skip-checkpoint", action="store_true", help="Evaluate the merge in memory and keep scores only"
+    )
     args = parser.parse_args()
     if (
         min(args.train_size, args.eval_size, args.max_new_tokens, args.eval_batch_size, args.lora_r, args.lr) <= 0
@@ -199,28 +237,12 @@ def main():
             for i, p in enumerate(eval_prompts)
         ]
         answers = backend.generate_until(requests)
-        hits, formatted, char_lens = [], 0, []
-        for idx, ans, tgt in zip(rows["test"], answers, eval_targets, strict=True):
-            c, f = grade(ans, tgt, strict)
-            if c:
-                hits.append(idx)
-            formatted += f
-            char_lens.append(len(ans))
         elapsed = round(time.time() - t0, 1)
-        res = {
-            "correct": len(hits),
-            "total": len(eval_prompts),
-            "accuracy": len(hits) / len(eval_prompts),
-            "format_rate": formatted / len(eval_prompts),
-            "avg_chars": round(sum(char_lens) / len(char_lens), 1),
-            "eval_seconds": elapsed,
-            "correct_rows": hits,
-        }
-        print(
-            f"[{label}] acc={res['accuracy']:.2%} ({res['correct']}/{res['total']}), format={res['format_rate']:.2%}, avg_chars={res['avg_chars']}, time={elapsed}s",
-            flush=True,
-        )
-        return res
+        if label == "BASE" and report["model_revision"]:
+            other = "legacy" if strict else "strict"
+            alternate = summarize(answers, eval_targets, rows["test"], other, elapsed, label)
+            save_record(args.base_cache, dict(report, scoring=other, base=alternate))
+        return summarize(answers, eval_targets, rows["test"], args.scoring, elapsed, label)
 
     report = {
         "model": args.model,
@@ -248,9 +270,24 @@ def main():
 
     print(f"Loading {args.model} in float16...", flush=True)
     base_model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.float16).to(device)
-    report["base"] = evaluate(base_model, "BASE")
+    report["model_revision"] = base_model.config._commit_hash
+    report["eval_batch_size"] = args.eval_batch_size
+    from base_scores import resolve_base, save_record
+
+    resolve_base(
+        report,
+        lambda: evaluate(base_model, "BASE"),
+        args.base_cache,
+        Path(__file__).with_name("baselines"),
+        args.base_mode,
+    )
     (out / "base.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
 
+    if args.base_only:
+        return
+
+    # Cache hits and fresh evaluations must start training from the same RNG state.
+    set_seed(args.seed)
     # Attach LoRA adapters (trainable weights stay fp32 for stable AdamW updates on T4)
     lora_cfg = LoraConfig(
         r=args.lora_r,
@@ -356,12 +393,13 @@ def main():
     report["training"] = stats
 
     # Save LoRA adapter separately and merge into base weights for clean lm_eval
-    adapter_dir = out / "lora_adapter"
-    model.save_pretrained(adapter_dir)
+    if not args.skip_checkpoint:
+        model.save_pretrained(out / "lora_adapter")
     merged = model.merge_and_unload(safe_merge=True)
-    checkpoint_dir = out / "checkpoint"
-    merged.save_pretrained(checkpoint_dir)
-    tok.save_pretrained(checkpoint_dir)
+    if not args.skip_checkpoint:
+        checkpoint_dir = out / "checkpoint"
+        merged.save_pretrained(checkpoint_dir)
+        tok.save_pretrained(checkpoint_dir)
     del model, optimizer, trainable_params
     gc.collect()
     torch.cuda.empty_cache()

@@ -2,6 +2,12 @@
 
 Open [the LoRA notebook](./ThinkRL_GSM8K_Algorithms.ipynb) in Colab. Select a GPU and run all cells.
 Change `ALGORITHM` and run the configuration cell and the following cells again.
+The default `QUICK_CHECK = True` uses 8 training and 8 test questions, groups of 2 where
+applicable and no checkpoint files. Check the number of optimizer steps and `weights_changed`.
+A zero change can mean all responses received the same reward. An update alone cannot
+establish that an algorithm improves accuracy. Set `QUICK_CHECK = False` for 512 training
+questions, 250 test questions, groups of 4 and saved weights.
+
 Each run starts from the same pretrained model. Each score archive includes the branch commit,
 prompt hash, selected rows and a check for changes to the LoRA parameters.
 
@@ -20,8 +26,45 @@ Synthetic pairs are a basic integration check. They do not represent human prefe
 Strict scoring checks the last line for `####` and the correct number. Legacy scoring allows
 a numeric fallback and adds a format bonus for online training except PRIME. Legacy Dr.GRPO
 also uses the earlier sampling settings and adapter dropout. Compare runs with the same scoring mode.
-The default is Qwen2.5-0.5B-Instruct. Reduce the group size to 2 and the evaluation batch size to 1
-if GPU memory is insufficient. Use the same settings across the runs you compare.
+The notebook uses Qwen2.5-0.5B-Instruct. Use the same settings across the runs you compare.
+
+### Base scores
+
+The RTX 3050 measured the following Qwen2.5-0.5B-Instruct scores with seed 42,
+a 256-token limit and an evaluation batch size of 4. See the [saved records](./baselines).
+
+| Test size | Strict | Legacy |
+|---|---:|---:|
+| 8 | 2/8 (25%) | 5/8 (62.5%) |
+| 250 | 9/250 (3.6%) | 86/250 (34.4%) |
+
+The notebook defaults to legacy scoring for the quick code check. In a local Dr.GRPO run
+the strict rule gave all 16 samples zero reward. Legacy mode produced four mixed groups
+and changed the adapter weights. It also changes sampling and dropout for Dr.GRPO.
+Use strict mode for final-line verification. Only 16 of the 250 base responses had the required format.
+
+A single greedy generation pass supplies both strict and legacy scores. The default
+`BASE_MODE = "auto"` first checks the runtime cache, then the repository baselines.
+A miss runs evaluation and saves both scores. The key includes the model and data revisions,
+test row order, prompt hash, scoring rule, token budget, evaluation batch size, precision,
+Transformers version and lm-eval version. Changes to the training algorithm do not invalidate it.
+The quick test questions form a subset of the full test. Test selection is independent of training size.
+
+Scores measured on different GPUs or PyTorch builds can differ. Check `base_source` in
+the score file. Use `"session"` for a baseline from the current notebook setup only.
+Use `"fresh"` to repeat the base measurement and update the runtime cache.
+Every training run still evaluates the trained model.
+
+To measure both scores locally from the repository root, install the Colab requirements and ThinkRL.
+Use a new output folder for each command.
+
+```sh
+python examples/colab/benchmark_gsm8k_lora.py --base-only --base-mode fresh --train-size 8 --eval-size 8 --output outputs/base-quick
+python examples/colab/benchmark_gsm8k_lora.py --base-only --base-mode fresh --output outputs/base-full
+```
+
+The CLI saves the selected score in `base.json` and both scores in `outputs/base-cache`.
+The repository baseline files contain evaluation settings, row numbers and metrics only.
 
 The [local RTX 3050 pilot](./gsm8k-rtx3050.json) used SmolLM2-135M with a separate
 [direct-answer protocol](./readiness.md). The base model got 2 of 100 correct. Dr.GRPO got 3 of 100.
