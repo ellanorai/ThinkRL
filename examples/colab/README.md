@@ -1,5 +1,10 @@
 # Test SmolLM2-135M with IPO and Dr.GRPO
 
+Use [the GPU notebook](./ThinkRL_IPO_DrGRPO.ipynb) for the tested GitHub revision.
+Select a GPU runtime in Google Colab and run all cells.
+
+## Use local changes
+
 From the root of ThinkRL, run `python examples/colab/build_notebook.py`.
 This command puts the local ThinkRL code in the notebook. Run it again after a code change.
 
@@ -37,10 +42,30 @@ It checks the row numbers and content hashes. Each evaluation uses zero example 
 One correct answer changes a score by one percentage point. Increase `eval_size` for a more precise comparison.
 This test measures performance on one task after training on the same task.
 
+## RTX 3050 results
+
+The [score report](./rtx3050-results.json) contains the test settings and question hashes.
+This run used the 6 GB laptop GPU and the default sample counts.
+
+| Model | Accuracy | Length-normalized accuracy | Peak PyTorch memory during training |
+|---|---:|---:|---:|
+| Base | 32% | 45% | No training |
+| IPO | 32% | 46% | 3,339 MiB |
+| Dr.GRPO | 32% | 45% | 2,579 MiB |
+
+The Dr.GRPO trainer used one prompt per step. The algorithm config has a separate
+`batch_size` default of 64 that the trainer does not use. All 128 groups had reward variation.
+The single extra correct answer for IPO on the normalized metric is insufficient evidence of a general improvement.
+
 ## Local GPU
 
 Install the CUDA build of PyTorch for your computer. Install the dependencies in
 `examples/colab/requirements.txt` and install ThinkRL with `python -m pip install -e .`.
+Use [the GPU notebook](./ThinkRL_IPO_DrGRPO.ipynb) for the tested GitHub revision.
+Select a GPU runtime in Google Colab and run all cells.
+
+## Use local changes
+
 From the root of ThinkRL, run the command below. Select an unused output directory for each run.
 
 ```sh
