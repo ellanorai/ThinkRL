@@ -114,9 +114,8 @@ def is_stub(algorithm: type) -> bool:
 def list_algorithms(include_stubs: bool = True) -> list[str]:
     """Registered algorithm names, optionally only the ones that can be constructed.
 
-    ``ALGORITHMS`` lists KTO, ORPO and RLOO alongside the rest, so anyone reading the
-    registry or the package namespace sees sixteen available algorithms when three of
-    them raise on construction. See #76.
+    ORPO and RLOO raise on construction. Aliases are included in this list.
+    A constructible algorithm can still require a dedicated data or reward pipeline.
     """
     names = sorted(ALGORITHMS)
     if include_stubs:

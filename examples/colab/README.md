@@ -1,28 +1,48 @@
-# Compare SmolLM2-135M before and after IPO
+# Test SmolLM2-135M with IPO and Dr.GRPO
 
-From the root of the ThinkRL checkout, run `python examples/colab/build_notebook.py`.
-The notebook includes the local source files. Build it again after you change the code.
+From the root of ThinkRL, run `python examples/colab/build_notebook.py`.
+This command puts the local ThinkRL code in the notebook. Run it again after a code change.
 
-1. Upload `outputs/ThinkRL_IPO.ipynb` to [Google Colab](https://colab.research.google.com/).
-2. Select a GPU runtime. Run all cells.
-3. Save the score archive. To keep the trained model, download the checkpoint folder before the runtime stops.
+1. Upload `outputs/ThinkRL_IPO_DrGRPO.ipynb` to [Google Colab](https://colab.research.google.com/).
+2. Select a GPU runtime.
+3. Keep `algorithm = "both"` for all three scores. To test only one method against the base model, select `"ipo"` or `"dr_grpo"`.
+4. Run all cells. Save the score archive. Download each checkpoint folder before the runtime stops if you need the weights.
+
+## Test procedure
 
 The script uses [EleutherAI lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness)
 to test [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M) on
 [HellaSwag](https://huggingface.co/datasets/Rowan/hellaswag).
-It saves the base scores before it trains the model.
 
-ThinkRL IPO uses 128 pairs from the training split. Each pair has one correct ending
-and one randomly selected incorrect ending. The script excludes prompts in the validation split.
-It updates the full model for one epoch. It uses one pair per batch and four batches per update.
+The script saves the base scores first. Each training run starts from the original model.
+Each run uses the same 128 training prompts. The script excludes prompts in the validation split.
 
-The script reloads the checkpoint. It tests the same 100 validation questions again.
-It checks the row numbers and the content hashes. Neither test gives the model examples in the prompt.
+- **IPO** compares the correct ending with one randomly selected incorrect ending.
+  It uses one pair per batch and four batches per update.
+- **Dr.GRPO** generates four endings per prompt. Each ending can have up to 16 new tokens.
+  The reward is the word F1 score against the correct ending. It counts words that the two endings have in common.
+  This score can reward common words even when the meaning is wrong. The script records how many groups have different rewards.
+
+The two methods have different update counts and generation costs. This test does not control for total compute.
+It uses labeled examples and a rule for feedback. There is no external AI judge.
+
+The script reloads each checkpoint and tests the same 100 validation questions again.
+It checks the row numbers and content hashes. Each evaluation uses zero example questions in the prompt.
 
 - `base.json` contains the first scores and the validation row numbers.
-- `results.json` contains both scores, the change in percentage points, and the run settings.
-- `acc` measures the fraction of correct answers.
-- `acc_norm` adjusts each ending's log likelihood for its length before it selects an answer.
+- `results.json` contains the settings, scores and changes in percentage points for each completed run.
+- `acc` is the fraction of correct answers.
+- `acc_norm` adjusts each ending's log likelihood for length before the harness selects an answer.
 
-Use the small run to check the procedure. A change of one correct answer moves the score by one percentage point.
-Increase `eval_size` for a more precise comparison. This test measures performance on one task after training on that task.
+One correct answer changes a score by one percentage point. Increase `eval_size` for a more precise comparison.
+This test measures performance on one task after training on the same task.
+
+## Local GPU
+
+Install the CUDA build of PyTorch for your computer. Install the dependencies in
+`examples/colab/requirements.txt` and install ThinkRL with `python -m pip install -e .`.
+From the root of ThinkRL, run the command below. Select an unused output directory for each run.
+
+```sh
+python examples/colab/benchmark_ipo.py --require-cuda --algorithm both --output outputs/comparison
+```

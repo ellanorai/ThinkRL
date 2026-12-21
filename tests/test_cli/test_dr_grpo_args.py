@@ -83,3 +83,13 @@ def test_dr_grpo_dry_run_does_not_train(mock_trainer, mock_get_model, mock_datas
 
     assert result.exit_code == 0, result.output
     mock_trainer.return_value.train.assert_not_called()
+
+
+def test_dr_grpo_accepts_answer_rewards(tmp_path, mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
+    callback = tmp_path / "reward.py"
+    callback.write_text("def reward_fn(prompts, completions, targets):\n    return [x == y for x, y in zip(completions, targets)]")
+    result = runner.invoke(app, [*BASE, "--reward-fn", str(callback), "--target-column", "gold"])
+    assert result.exit_code == 0, result.output
+    assert mock_dataset.call_args.kwargs["target_column"] == "gold"
+    score = mock_trainer.call_args.kwargs["reward_fn"]
+    assert score(["a", "a"], ["x", "y"], targets=["x", "x"]).tolist() == [1.0, 0.0]

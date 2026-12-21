@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import random
 
+from benchmark_dr_grpo import train_dr_grpo
 from huggingface_hub import hf_hub_download
 from lm_eval import simple_evaluate, tasks
 from lm_eval.models.huggingface import HFLM
@@ -76,7 +77,7 @@ def make_pairs(task, tokenizer, count, held_out):
 
 
 def evaluate(model, tokenizer, manager, task, indices):
-    lm = HFLM(pretrained=model.eval(), tokenizer=tokenizer, batch_size=1)
+    lm = HFLM(pretrained=model.eval(), tokenizer=tokenizer, batch_size=4 if model.device.type == "cuda" else 1)
     result = simple_evaluate(
         model=lm,
         tasks=[task],
@@ -101,7 +102,24 @@ def evaluate(model, tokenizer, manager, task, indices):
     }
 
 
-def run(output, train_pairs, eval_size):
+def train_ipo(policy, tokenizer, pairs, device):
+    reference = copy.deepcopy(policy).eval().requires_grad_(False)
+    config = IPOConfig(learning_rate=2e-6, tau=0.1, length_normalization=True, gradient_accumulation_steps=4)
+    trainer = IPOTrainer(
+        model=policy,
+        ref_model=reference,
+        config=config,
+        tokenizer=tokenizer,
+        train_dataset=pairs,
+        args=DPOTrainerConfig(per_device_train_batch_size=1, num_train_epochs=1),
+        device=device,
+        optimizer=torch.optim.AdamW(policy.parameters(), lr=config.learning_rate, foreach=False, weight_decay=0),
+    )
+    metrics = trainer.train()
+    return {**vars(config), "last_loss": metrics["loss"], "batches": trainer.global_step}
+
+
+def run(output, train_pairs, eval_size, algorithm):
     if min(train_pairs, eval_size) < 1:
         raise ValueError("Sample counts must be positive")
     output.mkdir(parents=True, exist_ok=False)
@@ -127,6 +145,7 @@ def run(output, train_pairs, eval_size):
         "seed": SEED,
         "train_pairs": train_pairs,
         "device": device,
+        "gpu": torch.cuda.get_device_name() if device == "cuda" else None,
         "versions": {p: version(p) for p in ("lm_eval", "torch", "transformers", "datasets")},
     }
 
@@ -134,50 +153,54 @@ def run(output, train_pairs, eval_size):
     base = evaluate(policy, tokenizer, manager, task, indices)
     report["base"] = base
     (output / "base.json").write_text(json.dumps(report, indent=2))
-    print("2. Train with ThinkRL IPO", flush=True)
-    set_seed(SEED)
     pairs = make_pairs(task, tokenizer, train_pairs, set(validation["query"]))
-    reference = copy.deepcopy(policy).eval().requires_grad_(False)
-    config = IPOConfig(learning_rate=2e-6, tau=0.1, length_normalization=True, gradient_accumulation_steps=4)
-    trainer = IPOTrainer(
-        model=policy,
-        ref_model=reference,
-        config=config,
-        tokenizer=tokenizer,
-        train_dataset=pairs,
-        args=DPOTrainerConfig(per_device_train_batch_size=1, num_train_epochs=1),
-        device=device,
-    )
-    metrics = trainer.train()
-    if not math.isfinite(metrics["loss"]) or not any(
-        not torch.equal(p, r) for p, r in zip(policy.parameters(), reference.parameters(), strict=True)
-    ):
-        raise RuntimeError("IPO did not produce a finite loss and changed weights")
-    if not all(torch.isfinite(p).all().item() for p in policy.parameters()):
-        raise RuntimeError("The trained weights contain invalid values")
-    report["ipo"] = {**vars(config), "last_loss": metrics["loss"], "batches": trainer.global_step}
-    trainer.save_model(str(output / "checkpoint"))
-    del trainer, reference, policy
-    gc.collect()
-    if device == "cuda":
-        torch.cuda.empty_cache()
+    del policy
+    methods = {"ipo": train_ipo, "dr_grpo": train_dr_grpo}
+    for name in methods if algorithm == "both" else [algorithm]:
+        print(f"Train {name} from the original base weights", flush=True)
+        set_seed(SEED)
+        if device == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        policy = AutoModelForCausalLM.from_pretrained(MODEL, revision=REVISION, torch_dtype=torch.float32).to(device)
+        policy.config.use_cache = False
+        before = policy.get_input_embeddings().weight.detach().clone()
+        settings = methods[name](policy, tokenizer, pairs, device)
+        if not math.isfinite(settings["last_loss"]) or torch.equal(before, policy.get_input_embeddings().weight):
+            raise RuntimeError(f"{name} failed the loss or embedding update check")
+        if not all(torch.isfinite(p).all().item() for p in policy.parameters()):
+            raise RuntimeError("The trained weights contain invalid values")
+        checkpoint = output / name / "checkpoint"
+        policy.save_pretrained(checkpoint)
+        tokenizer.save_pretrained(checkpoint)
+        del before, policy
+        gc.collect()
+        if device == "cuda":
+            settings["peak_allocated_mib"] = round(torch.cuda.max_memory_allocated() / 1024**2)
+            torch.cuda.empty_cache()
 
-    print("3. Evaluate the saved checkpoint", flush=True)
-    trained = AutoModelForCausalLM.from_pretrained(output / "checkpoint").to(device)
-    after = evaluate(trained, tokenizer, manager, task, indices)
-    if base["hashes"] != after["hashes"]:
-        raise RuntimeError("The validation data changed")
-    report["trained"] = after
-    report["change_percentage_points"] = {key: 100 * (after[key] - base[key]) for key in ("acc", "acc_norm")}
-    (output / "results.json").write_text(json.dumps(report, indent=2))
-    for key, change in report["change_percentage_points"].items():
-        print(f"{key}    base {base[key]:.2%}    IPO {after[key]:.2%}    change {change:+.2f} percentage points")
+        print(f"Evaluate the saved {name} checkpoint", flush=True)
+        trained = AutoModelForCausalLM.from_pretrained(checkpoint).to(device)
+        after = evaluate(trained, tokenizer, manager, task, indices)
+        del trained
+        if base["hashes"] != after["hashes"]:
+            raise RuntimeError("The validation data changed")
+        changes = {key: 100 * (after[key] - base[key]) for key in ("acc", "acc_norm")}
+        report[name] = {"settings": settings, "trained": after, "change_percentage_points": changes}
+        (output / "results.json").write_text(json.dumps(report, indent=2, allow_nan=False))
+        for key, change in changes.items():
+            print(
+                f"{key}    base {base[key]:.2%}    {name} {after[key]:.2%}    change {change:+.2f} percentage points"
+            )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("ipo_run"))
+    parser.add_argument("--output", type=Path, default=Path("thinkrl_run"))
     parser.add_argument("--train-pairs", type=int, default=128)
     parser.add_argument("--eval-size", type=int, default=100)
+    parser.add_argument("--algorithm", choices=["ipo", "dr_grpo", "both"], default="both")
+    parser.add_argument("--require-cuda", action="store_true")
     args = parser.parse_args()
-    run(args.output, args.train_pairs, args.eval_size)
+    if args.require_cuda and not torch.cuda.is_available():
+        parser.error("CUDA was requested but is unavailable")
+    run(args.output, args.train_pairs, args.eval_size, args.algorithm)

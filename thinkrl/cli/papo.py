@@ -28,6 +28,10 @@ def papo(
     ref_model: Annotated[
         str | None, Option("--ref-model", "-r", help="Reference model name or path. Only used if --kl-coeff > 0")
     ] = None,
+    reward_path: Annotated[
+        Path | None, Option("--reward-fn", exists=True, dir_okay=False, help="Trusted Python file defining reward_fn")
+    ] = None,
+    target_column: Annotated[str, Option("--target-column", help="Reference answer column for reward_fn")] = "answer",
     dataset_split: Annotated[str, Option("--dataset-split", help="Dataset split to load")] = "train",
     dataset_config: Annotated[str | None, Option("--dataset-config", help="Dataset config name")] = None,
     prompt_column: Annotated[str, Option("--prompt-column", "-pc", help="Column name for prompts")] = "prompt",
@@ -137,16 +141,22 @@ def papo(
         tokenizer=tokenizer,
         split=dataset_split,
         prompt_column=prompt_column,
+        target_column=target_column,
         source=source,
         max_length=max_length,
         max_samples=max_samples,
         dataset_config=dataset_config,
     )
 
-    typer.echo("Warning: No reward model support yet for papo. Using dummy len-based reward.")
+    if reward_path is not None:
+        from thinkrl.cli.reward_callback import load_reward_callback
 
-    def reward_fn(prompts: list[str], completions: list[str], **_kwargs) -> torch.Tensor:
-        return torch.tensor([float(len(c)) for c in completions])
+        reward_fn = load_reward_callback(reward_path)
+    else:
+        typer.echo("Warning: Using a dummy length reward. Supply --reward-fn for training.")
+
+        def reward_fn(prompts: list[str], completions: list[str], **_kwargs) -> torch.Tensor:
+            return torch.tensor([float(len(c)) for c in completions])
 
     trainer = PAPOTrainer(
         model=policy_model,

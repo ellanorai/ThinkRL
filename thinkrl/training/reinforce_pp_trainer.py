@@ -12,6 +12,7 @@ from thinkrl.evaluation.periodic import build_periodic_evaluator
 from thinkrl.integration.vllm_client import VLLMClient
 from thinkrl.logging.rollout import RolloutInspector
 from thinkrl.training.distributed import unwrap_model, wrap_policy
+from thinkrl.training.rollout_masks import local_rollout, padded_attention
 from thinkrl.utils.checkpoint import CheckpointManager, save_training_checkpoint
 from thinkrl.utils.logging import get_logger
 
@@ -277,7 +278,7 @@ class ReinforcePPTrainer:
 
                 # 3. Train Step (with gradient accumulation)
                 grad_accum_steps = self.algorithm.config.gradient_accumulation_steps
-                is_accumulating = (step + 1) % grad_accum_steps != 0
+                is_accumulating = step + 1 < steps and (step + 1) % grad_accum_steps != 0
 
                 # Train step handles its own backward, but we control optimizer step
                 metrics = self.algorithm.train_on_rollout(rollout_data, accumulate_grad=is_accumulating)
@@ -337,7 +338,7 @@ class ReinforcePPTrainer:
 
         # Expand prompts if generating multiple sequences per prompt
         num_return_sequences = self.generation_config.num_return_sequences
-        if num_return_sequences > 1:
+        if self.use_vllm and num_return_sequences > 1:
             expanded_prompts = []
             for p in prompts_text:
                 expanded_prompts.extend([p] * num_return_sequences)
@@ -386,19 +387,14 @@ class ReinforcePPTrainer:
                 curr_labels[: len(curr_input_ids)] = -100
                 labels.append(curr_labels)
 
-                # Construct aligned old_log_probs for the full sequence.
-                # The algorithm's get_log_probs() applies a causal shift: logits[t]
-                # predicts labels[t+1], so log_probs[t] = log P(token[t+1] | context[0:t]).
-                # After the shift, generated token logprobs start at position
-                # (num_prompt_tokens - 1) in the output tensor. vLLM's logprobs[k]
-                # is the log prob of generating the k-th token, matching this alignment.
+                # The first completion log probability belongs at the first completion label.
                 if has_valid_logprobs:
                     curr_log_probs = torch.tensor(
                         log_probs_list[i], dtype=torch.float, device=self.device
                     )
                     full_log_probs = torch.zeros(len(curr_full), device=self.device)
                     num_prompt_tokens = len(curr_input_ids)
-                    start_pos = num_prompt_tokens - 1
+                    start_pos = num_prompt_tokens
                     end_pos = min(start_pos + len(curr_log_probs), len(full_log_probs))
                     use_len = end_pos - start_pos
                     full_log_probs[start_pos:end_pos] = curr_log_probs[:use_len]
@@ -412,7 +408,7 @@ class ReinforcePPTrainer:
 
             result = {
                 "input_ids": full_sequences_padded,
-                "attention_mask": (full_sequences_padded != self.tokenizer.pad_token_id).long(),
+                "attention_mask": padded_attention(full_sequences),
                 "labels": labels_padded,
                 "generated_ids": generated_ids_padded,
                 "completions_text": completions_text,
@@ -453,15 +449,4 @@ class ReinforcePPTrainer:
 
                 full_sequences = outputs.sequences
 
-                input_len = input_ids.shape[1]
-                generated_ids = full_sequences[:, input_len:]
-
-                labels = full_sequences.clone()
-                labels[:, :input_len] = -100
-
-            return {
-                "input_ids": full_sequences,
-                "attention_mask": (full_sequences != self.tokenizer.pad_token_id).long(),
-                "labels": labels,
-                "generated_ids": generated_ids,
-            }
+            return local_rollout(full_sequences, attention_mask, num_return_sequences, self.tokenizer.eos_token_id)

@@ -89,3 +89,15 @@ def test_entropy_coeff_zero_skips_the_entropy_forward_pass_entirely():
     metrics = algorithm.compute_loss(make_batch(batch_size=4))
 
     assert metrics["entropy_loss"] == 0.0
+
+
+def test_loss_uses_fixed_generation_budget():
+    algorithm, _ = _algorithm(max_completion_length=16, entropy_coeff=0.0)
+    batch = make_batch(batch_size=2)
+    batch["rewards"] = torch.tensor([0.0, 1.0])
+    batch["labels"][0, -1] = -100
+    batch["old_log_probs"] = algorithm.compute_rollout_log_probs(batch)
+    first = algorithm.compute_loss(batch)["loss"]
+    assert first.abs() > 0
+    algorithm.config.max_completion_length = 32
+    torch.testing.assert_close(algorithm.compute_loss(batch)["loss"], first / 2)

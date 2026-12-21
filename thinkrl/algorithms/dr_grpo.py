@@ -54,6 +54,7 @@ class DrGRPOConfig:
 
     # Group settings
     group_size: int = 4
+    max_completion_length: int = 256
 
     # Training
     n_epochs: int = 1
@@ -84,6 +85,9 @@ class DrGRPOAlgorithm(BaseRLHFAlgorithm):
         **kwargs,
     ):
         config = config or DrGRPOConfig()
+
+        if config.group_size < 2 or config.max_completion_length < 1:
+            raise ValueError("Dr.GRPO requires group_size >= 2 and a positive completion limit")
 
         # Warn if KL is requested but no reference model is provided
         if ref_model is None and config.kl_coeff > 0:
@@ -189,6 +193,10 @@ class DrGRPOAlgorithm(BaseRLHFAlgorithm):
             action_mask=token_mask,
         )
 
+        # GRPOLoss returns a mean over live tokens. Dr.GRPO uses the same
+        # denominator for short and long completions (batch size times budget).
+        total_loss = total_loss * token_mask.sum() / (labels.size(0) * cfg.max_completion_length)
+
         # 7. Entropy (Optional, skipped entirely when the coefficient is 0 --
         # EntropyLoss computes softmax unconditionally regardless of coef, so this
         # also avoids a crash on Actor's default output, which has no full logits).
@@ -204,7 +212,7 @@ class DrGRPOAlgorithm(BaseRLHFAlgorithm):
                 logits = full_output.logits
             else:
                 logits = outputs["logits"] if isinstance(outputs, dict) else outputs
-            entropy_loss = self.entropy_loss_fn(logits, action_mask=token_mask)
+            entropy_loss = self.entropy_loss_fn(logits[:, :-1], action_mask=token_mask[:, 1:])
         else:
             entropy_loss = torch.zeros((), device=total_loss.device)
 

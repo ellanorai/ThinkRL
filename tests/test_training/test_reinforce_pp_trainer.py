@@ -88,7 +88,7 @@ class MockModel(nn.Module):
         return MagicMock(logits=logits)
 
     def generate(self, **kwargs):
-        input_ids = kwargs["input_ids"]
+        input_ids = kwargs["input_ids"].repeat_interleave(kwargs.get("num_return_sequences", 1), dim=0)
         batch_size = input_ids.shape[0]
         # Generate 5 new tokens
         new_tokens = torch.randint(0, 100, (batch_size, 5))

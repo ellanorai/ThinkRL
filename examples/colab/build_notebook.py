@@ -25,7 +25,12 @@ def build():
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
         for path in sorted((ROOT / "thinkrl").rglob("*.py")):
             bundle.write(path, path.relative_to(ROOT).as_posix())
-        for name in ("LICENSE", "examples/colab/benchmark_ipo.py", "examples/colab/requirements.txt"):
+        for name in (
+            "LICENSE",
+            "examples/colab/benchmark_dr_grpo.py",
+            "examples/colab/benchmark_ipo.py",
+            "examples/colab/requirements.txt",
+        ):
             bundle.write(ROOT / name, name)
 
     payload = base64.b64encode(archive.getvalue()).decode("ascii")
@@ -34,13 +39,13 @@ def build():
             "cell_type": "markdown",
             "metadata": {},
             "source": [
-                "# SmolLM2-135M before and after ThinkRL IPO\n",
+                "# SmolLM2-135M with ThinkRL IPO and Dr.GRPO\n",
                 "Select a GPU runtime. Run all cells. The notebook includes the local ThinkRL source. ",
                 "The first cell installs packages in a separate environment. The model and data are public.\n\n",
                 "The default run uses 128 training pairs and 100 validation questions from HellaSwag. ",
-                "Both evaluations use the same questions and zero examples in the prompt. ",
+                "All three evaluations use the same questions and zero examples in the prompt. ",
                 "Use this small run to check the training process. ",
-                "The last cell downloads both score files. Download the checkpoint folder separately to keep the weights.",
+                "The last cell downloads both score files. Download the checkpoint folders separately to keep the weights.",
             ],
         },
         code(
@@ -61,21 +66,32 @@ subprocess.run([python, "-c", "import torch; assert torch.cuda.is_available(); p
 print(root)
 """
         ),
-        code("""train_pairs = 128
+        code("""algorithm = "both"  # "ipo", "dr_grpo", or "both"
+train_pairs = 128
 eval_size = 100
 run = Path(tempfile.mkdtemp(dir=root)) / "scores"
 print("Output folder", run)
 subprocess.run([
     python, "-u", "examples/colab/benchmark_ipo.py",
-    "--train-pairs", str(train_pairs), "--eval-size", str(eval_size), "--output", str(run)
+    "--require-cuda", "--algorithm", algorithm, "--train-pairs", str(train_pairs), "--eval-size", str(eval_size), "--output", str(run)
 ], cwd=root, env=dict(os.environ, PYTHONPATH=str(root)), check=True)
 """),
-        code("""from google.colab import files
+        code("""import json
+import pandas as pd
+from google.colab import files
+
+report = json.loads((run / "results.json").read_text())
+rows = {"Base": report["base"]}
+for method in ("ipo", "dr_grpo"):
+    if method in report:
+        rows[method] = report[method]["trained"]
+display(pd.DataFrame.from_dict(rows, orient="index")[["acc", "acc_norm"]].style.format("{:.1%}"))
+
 with zipfile.ZipFile(run / "scores.zip", "w") as scores:
     for name in ("base.json", "results.json"):
         scores.write(run / name, name)
 files.download(str(run / "scores.zip"))
-print("Model folder", run / "checkpoint")
+print("Model folders", list(run.glob("*/checkpoint")))
 """),
     ]
     notebook = {
@@ -84,7 +100,7 @@ print("Model folder", run / "checkpoint")
         "metadata": {"accelerator": "GPU", "kernelspec": {"name": "python3", "display_name": "Python 3"}},
         "cells": cells,
     }
-    target = ROOT / "outputs" / "ThinkRL_IPO.ipynb"
+    target = ROOT / "outputs" / "ThinkRL_IPO_DrGRPO.ipynb"
     target.parent.mkdir(exist_ok=True)
     target.write_text(json.dumps(notebook, indent=1), encoding="utf-8")
     print(target)

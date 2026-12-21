@@ -172,7 +172,29 @@ class BaseRLHFAlgorithm(ABC):
         """
         Move the algorithm's models to the specified device.
         """
-        self.policy_model.to(device)
+        # Moving an initialized module to CUDA can replace its Parameter objects.
+        # Keep every optimizer attached to the parameters used in the forward pass.
+        for model_name, optimizer_name in (
+            ("policy_model", "optimizer"),
+            ("value_model", "value_optimizer"),
+            ("prm_model", "prm_optimizer"),
+            ("cfn", "cfn_optimizer"),
+        ):
+            model = getattr(self, model_name, None)
+            if model is None:
+                continue
+            optimizer = getattr(self, optimizer_name, None)
+            before = list(model.parameters())
+            model.to(device)
+            if optimizer is None:
+                continue
+            moved = {old: new for old, new in zip(before, model.parameters(), strict=True) if old is not new}
+            if moved:
+                state = optimizer.state_dict() if optimizer.state else None
+                for group in optimizer.param_groups:
+                    group["params"] = [moved.get(p, p) for p in group["params"]]
+                if state is not None:
+                    optimizer.load_state_dict(state)
         if self.ref_model is not None:
             self.ref_model.to(device)
         return self

@@ -118,8 +118,7 @@ than a shipped abstraction today, so it is worth being precise about what exists
   tokens and not tool output; see #130)*
 - **Chain-of-Thought (CoT)**: Linear reasoning traces. *(planned, not implemented)*
 - **Tree-of-Thought (ToT)**: Branching exploration. *(planned, not implemented)*
-- **Multimodal Inputs**: Visual and textual context via PAPO. *(the algorithm is
-  implemented and exported as of #90, and has no trainer; see #124)*
+- **PAPO** uses text masking. The trainer does not accept images.
 
 ---
 
@@ -137,7 +136,7 @@ ThinkRL implements standard baselines and cutting-edge **Reasoning-Aware** algor
 | **VAPO** | **Value-Aware Policy Opt.** | Explicit value guidance for complex tasks |
 | **DAPO** | **Dynamic Asymmetric Policy Opt.** | Long-horizon reasoning stability |
 | **COPO** | **Count-based Online Pref. Opt.** | Exploration-heavy environments |
-| **PAPO** | **Perception-Aware Policy Opt.** | Multimodal reasoning & grounding |
+| **PAPO** | **Perception-Aware Policy Opt.** | Text masking experiments |
 | **STaR** | **Self-Taught Reasoner** | Bootstrapping reasoning with hints |
 
 ---
@@ -199,19 +198,15 @@ trainer.train()
 > `CoTConfig` do not exist and importing them raises `ImportError`; the modules under
 > `thinkrl/reasoning/` are empty placeholders. See the In Development section below.
 
-**2. RLHF with GRPO**
+**2. Test IPO and Dr.GRPO**
 
-```bash
-# GRPO is the training loop that is implemented end to end today.
-thinkrl grpo \
-    --model HuggingFaceTB/SmolLM2-135M \
-    --dataset gsm8k \
-    --steps 1000
-```
+Use the [Colab instructions](./examples/colab/README.md) to compare the same base model
+with two independently trained checkpoints. Use the [algorithm test report](./examples/colab/readiness.md)
+to check which trainers support your feedback source.
 
-> The generic `--algo` entry point does not exist yet: `thinkrl.cli.train_rl` is not a
-> module, and the `train`, `sft`, `dpo` and `ppo` subcommands are stubs. GRPO and STaR are
-> the two implemented CLIs.
+For online training, select a reward function that measures the task. Several commands
+use a length reward when you do not supply one. Use that option only to test the setup.
+
 
 ---
 
@@ -237,7 +232,7 @@ DPO, PRM and multimodal PAPO examples are not written yet.
 <a id="implementation-status"></a>
 ## 📊 Implementation Status
 
-### ✅ Production-Ready
+### Implemented components
 - **Algorithm implementations**: PPO, GRPO, DPO, IPO, VAPO, DAPO, COPO, REINFORCE++
   (implemented and unit tested; see Training Loops below for which have a working CLI)
 - **Models**: Actor, Critic, Reward Model, Process Reward Model (PRM)
@@ -249,16 +244,13 @@ DPO, PRM and multimodal PAPO examples are not written yet.
 - **vLLM Integration**: High-throughput generation client/worker
 
 ### 🚧 In Development
-- **Training Loops**: REINFORCE++ is the only algorithm validated end to end against
-  accuracy benchmarks. GRPO and STaR have working CLI commands that train, but have not
-  been benchmark validated. SFT, DPO, PPO, ORPO, KTO and reward model training are not
-  yet implemented and their CLI commands exit with an error.
+- **Training loops**. ORPO and RLOO stop at initialization. REINFORCE has an
+  optimizer step and no dedicated trainer. REINFORCE++ has its own trainer.
 - **CoT/ToT Trainers**: Chain-of-Thought and Tree-of-Thought training modules
 - **Multimodal Training**: PAPO implementation for vision-language models
 - **Complete Examples**: End-to-end training scripts
 
 ### 📋 Planned
-- Evaluation harness integration
 - Model serving infrastructure
 - Additional reasoning algorithms (STaR fully integrated)
 

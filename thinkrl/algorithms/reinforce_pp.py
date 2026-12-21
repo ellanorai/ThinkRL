@@ -107,6 +107,7 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
         )
         self.config: REINFORCEPPConfig = config
 
+        self.pending_batches = 0
         # Ensure reference model exists
         if self.ref_model is None:
             # For k=1, ref model is needed for reward calculation
@@ -145,15 +146,6 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
         else:
             self.policy_engine = self.policy_model
             self.ref_engine = self.ref_model
-
-    def to(self, device: torch.device | str) -> "REINFORCEPPAlgorithm":
-        """
-        Move the algorithm's models to the specified device.
-        """
-        self.policy_model.to(device)
-        if self.ref_model is not None:
-            self.ref_model.to(device)
-        return self
 
     def _global_statistics(
         self, tensor: torch.Tensor, mask: torch.Tensor | None = None
@@ -248,33 +240,15 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
         # Use engine if available
         model = self.policy_engine if self.policy_engine else self.policy_model
         outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-        # Check if output comes from Actor (tuple of log_probs) or HF model (logits)
-        if isinstance(outputs, tuple):
-            # Actor returns (log_probs, outputs) or (log_probs,)
-            log_probs = outputs[0]
-            # Ensure valid length (Actor shifts internally)
-            # Pad with 0 to match [B, S] shape if needed, similar to get_log_probs
-            if log_probs.shape[1] == input_ids.shape[1] - 1:
-                padding = torch.zeros(log_probs.size(0), 1, device=log_probs.device, dtype=log_probs.dtype)
-                log_probs = torch.cat([log_probs, padding], dim=1)
-        else:
-            logits = outputs.logits if hasattr(outputs, "logits") else outputs
-            log_probs = self.get_log_probs(logits, labels)
+        log_probs = self.get_log_probs(outputs.logits if hasattr(outputs, "logits") else outputs, labels)
 
         # --- 2. Reference Policy Forward ---
         with torch.no_grad():
             ref_model = self.ref_engine if self.ref_engine else self.ref_model
             ref_outputs = ref_model(input_ids=input_ids, attention_mask=attention_mask)
-            if isinstance(ref_outputs, tuple):
-                ref_log_probs = ref_outputs[0]
-                if ref_log_probs.shape[1] == input_ids.shape[1] - 1:
-                    padding = torch.zeros(
-                        ref_log_probs.size(0), 1, device=ref_log_probs.device, dtype=ref_log_probs.dtype
-                    )
-                    ref_log_probs = torch.cat([ref_log_probs, padding], dim=1)
-            else:
-                ref_logits = ref_outputs.logits if hasattr(ref_outputs, "logits") else ref_outputs
-                ref_log_probs = self.get_log_probs(ref_logits, labels)
+            ref_log_probs = self.get_log_probs(
+                ref_outputs.logits if hasattr(ref_outputs, "logits") else ref_outputs, labels
+            )
 
         # --- 3. Advantage Estimation & Normalization ---
         batch_size = rewards.shape[0]
@@ -388,6 +362,12 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
         # Return TENSOR loss for backprop, and detached metrics for logging
         return {"loss": total_loss, "metrics": metrics}
 
+    @torch.no_grad()
+    def compute_rollout_log_probs(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        model = self.policy_engine if self.policy_engine else self.policy_model
+        outputs = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
+        return self.get_log_probs(outputs.logits if hasattr(outputs, "logits") else outputs, batch["labels"])
+
     def training_step(self, batch: dict[str, torch.Tensor], accumulate_grad: bool = False) -> dict[str, float]:
         """
         Execute single training step.
@@ -402,8 +382,7 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
 
         self.policy_model.train()
 
-        # Only zero gradients at the start of accumulation
-        if not accumulate_grad:
+        if not self.pending_batches:
             self.optimizer.zero_grad()
 
         # Compute loss
@@ -423,7 +402,13 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
                 self.policy_engine.step()
         else:
             loss.backward()
+            self.pending_batches += 1
             if not accumulate_grad:
+                if grad_accum_steps != self.pending_batches:
+                    for param in self.policy_model.parameters():
+                        if param.grad is not None:
+                            param.grad.mul_(grad_accum_steps / self.pending_batches)
+                self.pending_batches = 0
                 grad_norm = nn.utils.clip_grad_norm_(
                     self.policy_model.parameters(),
                     self.config.clip_grad_norm,
@@ -445,21 +430,8 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
             batch: Batch of rollout data
             accumulate_grad: If True, skip optimizer step (for gradient accumulation)
         """
-        # Ensure we have old_log_probs for PPO constraint
-        with torch.no_grad():
-            if "old_log_probs" not in batch:
-                model = self.policy_engine if self.policy_engine else self.policy_model
-                outputs = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
-
-                if isinstance(outputs, tuple):
-                    log_probs = outputs[0]
-                    if log_probs.shape[1] == batch["input_ids"].shape[1] - 1:
-                        padding = torch.zeros(log_probs.size(0), 1, device=log_probs.device, dtype=log_probs.dtype)
-                        log_probs = torch.cat([log_probs, padding], dim=1)
-                    batch["old_log_probs"] = log_probs
-                else:
-                    logits = outputs.logits if hasattr(outputs, "logits") else outputs
-                    batch["old_log_probs"] = self.get_log_probs(logits, batch["labels"])
+        if "old_log_probs" not in batch:
+            batch["old_log_probs"] = self.compute_rollout_log_probs(batch)
 
         epoch_metrics = []
         for _ in range(self.config.n_epochs):

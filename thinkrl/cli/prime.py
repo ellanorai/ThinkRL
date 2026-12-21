@@ -32,6 +32,10 @@ def prime(
         str | None,
         Option("--prm-model", help="Implicit PRM model name or path. Clones --ref-model if omitted"),
     ] = None,
+    reward_path: Annotated[
+        Path | None, Option("--reward-fn", exists=True, dir_okay=False, help="Trusted Python file defining reward_fn")
+    ] = None,
+    target_column: Annotated[str, Option("--target-column", help="Reference answer column for reward_fn")] = "answer",
     dataset_split: Annotated[str, Option("--dataset-split", help="Dataset split to load")] = "train",
     dataset_config: Annotated[str | None, Option("--dataset-config", help="Dataset config name")] = None,
     prompt_column: Annotated[str, Option("--prompt-column", "-pc", help="Column name for prompts")] = "prompt",
@@ -121,19 +125,22 @@ def prime(
         tokenizer=tokenizer,
         split=dataset_split,
         prompt_column=prompt_column,
+        target_column=target_column,
         source=source,
         max_length=max_length,
         max_samples=max_samples,
         dataset_config=dataset_config,
     )
 
-    typer.echo(
-        "Note: PRIME scores completions with outcome labels from the dataset's reward "
-        "column, not a reward model. Using a dummy len-threshold outcome label."
-    )
+    if reward_path is not None:
+        from thinkrl.cli.reward_callback import load_reward_callback
 
-    def reward_fn(prompts: list[str], completions: list[str], **_kwargs) -> torch.Tensor:
-        return torch.tensor([1.0 if len(c) > 20 else 0.0 for c in completions])
+        reward_fn = load_reward_callback(reward_path, binary=True)
+    else:
+        typer.echo("Warning: Using a dummy length reward. Supply --reward-fn for training.")
+
+        def reward_fn(prompts: list[str], completions: list[str], **_kwargs) -> torch.Tensor:
+            return torch.tensor([1.0 if len(c) > 20 else 0.0 for c in completions])
 
     trainer = PRIMETrainer(
         model=policy_model,

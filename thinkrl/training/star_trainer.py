@@ -10,6 +10,8 @@ from thinkrl.algorithms.star import STaRAlgorithm, STaRConfig
 from thinkrl.data.datasets import RLHFDataset
 from thinkrl.data.loaders import RLHFDataLoader
 from thinkrl.evaluation.periodic import build_periodic_evaluator
+from thinkrl.models.actor import Actor
+from thinkrl.training.rollout_masks import local_rollout
 from thinkrl.utils.checkpoint import CheckpointManager, save_training_checkpoint
 from thinkrl.utils.logging import get_logger
 
@@ -129,6 +131,7 @@ class STaRTrainer:
             # 4. Reset Model to Base weights
             logger.info("Resetting model to base pre-trained weights...")
             self.model.load_state_dict(self.base_model_state)
+            self.algorithm.optimizer.state.clear()
 
             # 5. Fine-tune on collected data
             self.fine_tune(collected_data, iter_idx)
@@ -166,6 +169,7 @@ class STaRTrainer:
             tokenizer=self.tokenizer,
             batch_size=self.config.generation_batch_size,
             shuffle=True,
+            drop_last=False,
         )
 
         successful_samples = []
@@ -186,17 +190,29 @@ class STaRTrainer:
         logger.info(f"Iteration {iter_idx}: Collected {len(successful_samples)} successful reasoning chains.")
         return successful_samples
 
+    @torch.no_grad()
+    def _generate(self, prompts):
+        self.model.eval()
+        side = self.tokenizer.padding_side
+        try:
+            self.tokenizer.padding_side = "left"
+            inputs = self.tokenizer(prompts, return_tensors="pt", padding=True).to(self.device)
+        finally:
+            self.tokenizer.padding_side = side
+        # Actor.generate supplies its own defaults, overriding the requested generation budget.
+        model = self.model.model if isinstance(self.model, Actor) else self.model
+        outputs = model.generate(
+            input_ids=inputs.input_ids, attention_mask=inputs.attention_mask, generation_config=self.generation_config
+        )
+        rollout = local_rollout(outputs, inputs.attention_mask, 1, self.tokenizer.eos_token_id)
+        completions = self.tokenizer.batch_decode(rollout["generated_ids"], skip_special_tokens=True)
+        return inputs, [row[row != -100] for row in rollout["labels"]], completions
+
     def generate_and_filter(self, prompts: list[str], targets: list[str] = None):
         """
         Standard generation and correctness filtering.
         """
-        self.model.eval()
-        inputs = self.tokenizer(prompts, return_tensors="pt", padding=True).to(self.device)
-
-        with torch.no_grad():
-            outputs = self.model.generate(**inputs, generation_config=self.generation_config)
-
-        completions = self.tokenizer.batch_decode(outputs[:, inputs.input_ids.shape[1] :], skip_special_tokens=True)
+        inputs, generated, completions = self._generate(prompts)
 
         # Identity correct ones
         rewards = self.reward_fn(prompts, completions, targets=targets)
@@ -209,7 +225,7 @@ class STaRTrainer:
             if r > 0.5:  # Correct
                 # Store (input_ids, labels) where labels mask the prompt
                 prompt_ids = inputs.input_ids[i][inputs.attention_mask[i] == 1]
-                gen_ids = outputs[i][inputs.input_ids.shape[1] :]
+                gen_ids = generated[i]
                 full_seq = torch.cat([prompt_ids, gen_ids])
                 labels = full_seq.clone()
                 labels[: len(prompt_ids)] = -100
@@ -233,23 +249,19 @@ class STaRTrainer:
             for p, t in zip(failed_prompts, failed_targets)
         ]
 
-        self.model.eval()
-        inputs = self.tokenizer(hint_prompts, return_tensors="pt", padding=True).to(self.device)
-
-        with torch.no_grad():
-            outputs = self.model.generate(**inputs, generation_config=self.generation_config)
-
-        completions = self.tokenizer.batch_decode(outputs[:, inputs.input_ids.shape[1] :], skip_special_tokens=True)
+        inputs, generated, completions = self._generate(hint_prompts)
 
         # Verify if the rationalized chain still leads to the correct answer
         # (Though we provided the answer, we want a valid logical chain)
         rewards = self.reward_fn(hint_prompts, completions, targets=failed_targets)
 
+        # The hint is for generation only. Train against the original question.
+        originals = self.tokenizer(failed_prompts, return_tensors="pt", padding=True).to(self.device)
         rationalized_data = []
         for i, r in enumerate(rewards):
             if r > 0.5:
-                prompt_ids = inputs.input_ids[i][inputs.attention_mask[i] == 1]
-                gen_ids = outputs[i][inputs.input_ids.shape[1] :]
+                prompt_ids = originals.input_ids[i][originals.attention_mask[i] == 1]
+                gen_ids = generated[i]
                 full_seq = torch.cat([prompt_ids, gen_ids])
                 labels = full_seq.clone()
                 labels[: len(prompt_ids)] = -100

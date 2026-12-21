@@ -10,6 +10,7 @@ from thinkrl.data.datasets import RLHFDataset
 from thinkrl.data.loaders import RLHFDataLoader
 from thinkrl.integration.vllm_client import VLLMClient
 from thinkrl.models.actor import Actor
+from thinkrl.training.rollout_masks import local_rollout, padded_attention
 from thinkrl.utils.logging import get_logger
 from thinkrl.utils.metrics import MetricsTracker
 
@@ -296,7 +297,7 @@ class KTOTrainer:
 
             result = {
                 "input_ids": full_sequences_padded,
-                "attention_mask": (full_sequences_padded != self.tokenizer.pad_token_id).long(),
+                "attention_mask": padded_attention(full_sequences),
                 "labels": labels_padded,
                 "generated_ids": generated_ids_padded,
                 "completions_text": completions_text,
@@ -324,15 +325,4 @@ class KTOTrainer:
 
                 full_sequences = outputs
 
-                input_len = input_ids.shape[1]
-                generated_ids = full_sequences[:, input_len:]
-
-                labels = full_sequences.clone()
-                labels[:, :input_len] = -100
-
-            return {
-                "input_ids": full_sequences,
-                "attention_mask": (full_sequences != self.tokenizer.pad_token_id).long(),
-                "labels": labels,
-                "generated_ids": generated_ids,
-            }
+            return local_rollout(full_sequences, attention_mask, num_return_sequences, self.tokenizer.eos_token_id)

@@ -130,7 +130,7 @@ def vapo(
     )
 
     if reward_model:
-        reward_model_inst = get_model(reward_model, model_type="reward", bf16=bf16, trust_remote_code=trust_remote_code)
+        reward_model_inst = get_model(reward_model, model_type="reward", require_reward_head=True, bf16=bf16, trust_remote_code=trust_remote_code)
         reward_tokenizer = AutoTokenizer.from_pretrained(reward_model, trust_remote_code=trust_remote_code)
         if reward_tokenizer.pad_token is None:
             reward_tokenizer.pad_token = reward_tokenizer.eos_token
