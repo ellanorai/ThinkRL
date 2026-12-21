@@ -1,0 +1,12 @@
+# Use the torch installation supplied by the Colab GPU runtime.
+lm_eval==0.4.9.2
+transformers==4.51.3
+peft==0.13.2
+datasets==2.21.0
+accelerate==0.34.2
+huggingface-hub==0.36.2
+evaluate==0.4.6
+numpy==2.2.6
+typer>=0.9
+pyyaml>=6
+scipy>=1.10

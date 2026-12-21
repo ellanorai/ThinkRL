@@ -169,8 +169,9 @@ class DPOTrainer:
         self.algorithm.to(self.device)
 
         metrics: dict[str, float] = {}
+        name = type(self).__name__.removesuffix("Trainer")
         for epoch in range(self.args.num_train_epochs):
-            progress = tqdm(dataloader, desc=f"DPO epoch {epoch + 1}/{self.args.num_train_epochs}")
+            progress = tqdm(dataloader, desc=f"{name} epoch {epoch + 1}/{self.args.num_train_epochs}")
             for batch in progress:
                 batch = {k: v.to(self.device) for k, v in batch.items()}
                 metrics = self.algorithm.training_step(batch)
@@ -180,7 +181,7 @@ class DPOTrainer:
 
         if self.global_step == 0:
             raise RuntimeError(
-                "DPO training finished without a single optimizer step. "
+                f"{name} training finished without a single optimizer step. "
                 "Check batch size and gradient_accumulation_steps against the dataset size."
             )
 
