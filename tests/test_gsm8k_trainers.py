@@ -53,26 +53,45 @@ def test_lora(name, tmp_path, monkeypatch):
         for _ in range(2)
     ]
 
+    # Exercise the single-prompt DAPO path with a fully filtered middle group.
+    if name == "dapo":
+        data.append(data[0].copy())
+    group_size = 4 if name == "dapo" else 2
+    calls = 0
+
     def reward(prompts, completions, targets):
+        nonlocal calls
+        calls += 1
+        if name == "dapo" and calls == 2:
+            return torch.zeros(len(prompts))
         assert targets == ["6"] * len(prompts)
         return (1 - torch.arange(len(prompts)) % 2).float()
 
     params = [p for p in net.parameters() if p.requires_grad]
     before = [p.detach().clone() for p in params]
     args = SimpleNamespace(
-        algorithm=name, model=str(tmp_path), seed=42, lr=0.001, group_size=2, max_new_tokens=4, inspect_every=0
+        algorithm=name,
+        model=str(tmp_path),
+        seed=42,
+        lr=0.001,
+        group_size=group_size,
+        max_new_tokens=4,
+        inspect_every=0,
     )
+    optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=0)
+    updates = []
+    optimizer.register_step_post_hook(lambda *_: updates.append(calls))
     fit(
         args,
         net,
         tok,
         data,
-        ["5 #### 6"] * 2,
+        ["5 #### 6"] * len(data),
         reward,
-        torch.optim.AdamW(params, lr=args.lr, weight_decay=0),
+        optimizer,
         GenerationConfig(
             max_new_tokens=4,
-            num_return_sequences=2,
+            num_return_sequences=group_size,
             temperature=1.0,
             top_k=0,
             top_p=1.0,
@@ -81,5 +100,7 @@ def test_lora(name, tmp_path, monkeypatch):
             eos_token_id=1,
         ),
     )
+    if name == "dapo":
+        assert updates == [1, 3]
     assert all(torch.isfinite(p).all() for p in params)
     assert any(not torch.equal(a, b) for a, b in zip(before, params, strict=True))

@@ -188,6 +188,32 @@ def test_compute_loss_masked_group_ratio(dapo_algo):
     assert torch.isclose(loss_dict["masked_group_ratio"], torch.tensor(0.5), atol=1e-5)
 
 
+@pytest.mark.parametrize("constant", [0.0, 0.1, 1.0])
+def test_empty_group_skips_adamw_then_training_resumes(dapo_algo, constant):
+    # One Colab prompt, four responses. Build AdamW momentum before the empty step.
+    ids = torch.arange(20).view(4, 5) % 10
+    labels = ids.clone()
+    labels[:, :2] = -100
+    batch = dict(input_ids=ids, attention_mask=torch.ones_like(ids), labels=labels)
+    mixed = dict(batch, rewards=torch.tensor([0.1, 0.0, 0.0, 0.0]))
+    assert dapo_algo.train_on_rollout(mixed.copy())[0]["skipped"] == 0
+    params = list(dapo_algo.policy_model.parameters())
+    before = [p.detach().clone() for p in params]
+    dapo_algo.config.n_epochs = 2
+    with patch.object(dapo_algo.optimizer, "step", wraps=dapo_algo.optimizer.step) as step:
+        result = dapo_algo.train_on_rollout(dict(batch, rewards=torch.full((4,), constant)))
+        step.assert_not_called()
+    assert len(result) == 1
+    metrics = result[0]
+    assert torch.isfinite(torch.tensor(list(metrics.values()))).all()
+    assert metrics["masked_group_ratio"] == metrics["skipped"] == 1
+    assert metrics["valid_tokens"] == metrics["loss"] == metrics["approx_kl"] == 0
+    assert metrics["ratio_min"] == metrics["ratio_max"] == metrics["ratio_mean"] == 1
+    assert all(torch.equal(p, b) for p, b in zip(params, before, strict=True))
+    assert dapo_algo.train_on_rollout(mixed)[0]["valid_tokens"] == 12
+    assert any(not torch.equal(p, b) for p, b in zip(params, before, strict=True))
+
+
 def test_overlong_penalty(dapo_algo):
     cfg = dapo_algo.config
     # max_len=20, cache_len=10 -> soft_start=10

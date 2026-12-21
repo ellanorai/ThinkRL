@@ -479,15 +479,20 @@ class DAPOAlgorithm(BaseRLHFAlgorithm):
 
         # Approximate KL divergence: E[r - 1 - log(r)]
         log_ratio = log_probs - old_log_probs
-        approx_kl = (ratio - 1 - log_ratio)[token_mask].mean()
+        approx_kl = (ratio - 1 - log_ratio)[token_mask].sum() / valid_tokens
 
         # Advantage statistics (per-sample, not per-token)
         sample_advantages = advantages[:, 0]  # First token has the sample advantage
 
         # Ratio statistics for monitoring
         ratio_masked = ratio[token_mask]
+        num_valid_tokens = ratio_masked.numel()
+        if not num_valid_tokens:
+            # No action was selected. Report the neutral policy ratio and zero spread.
+            ratio_masked = ratio.new_ones(1)
 
         return {
+            "valid_tokens": token_mask.sum(),
             "clip_frac": clip_frac,
             "clip_frac_high": clip_frac_high,
             "clip_frac_low": clip_frac_low,
@@ -497,7 +502,7 @@ class DAPOAlgorithm(BaseRLHFAlgorithm):
             "reward_mean": rewards.mean(),
             "reward_std": rewards.std() if rewards.numel() > 1 else torch.tensor(0.0),
             "ratio_mean": ratio_masked.mean(),
-            "ratio_std": ratio_masked.std() if ratio_masked.numel() > 1 else torch.tensor(0.0),
+            "ratio_std": ratio_masked.std() if num_valid_tokens > 1 else ratio.new_zeros(()),
             "ratio_max": ratio_masked.max(),
             "ratio_min": ratio_masked.min(),
         }
@@ -528,6 +533,17 @@ class DAPOAlgorithm(BaseRLHFAlgorithm):
         loss_dict = self.compute_loss(batch)
         loss = loss_dict["loss"]
 
+        # All DDP ranks must participate if any rank has valid tokens. Even
+        # zero gradients would let AdamW momentum and weight decay move the policy.
+        valid_tokens = loss_dict["valid_tokens"].clone()
+        if self.is_distributed:
+            dist.all_reduce(valid_tokens, op=dist.ReduceOp.SUM)
+        if not valid_tokens.item():
+            if self.is_distributed:
+                loss.backward()  # Complete DDP reduction before the next forward.
+            metrics = {key: value.item() for key, value in loss_dict.items()}
+            return {**metrics, "grad_norm": 0.0, "skipped": 1.0}
+
         loss.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(
             self.policy_model.parameters(),
@@ -542,6 +558,7 @@ class DAPOAlgorithm(BaseRLHFAlgorithm):
         # Convert to Python floats for logging
         metrics = {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()}
         metrics["grad_norm"] = grad_norm.item()
+        metrics["skipped"] = 0.0
 
         return metrics
 
@@ -580,6 +597,9 @@ class DAPOAlgorithm(BaseRLHFAlgorithm):
             metrics = self.training_step(batch, old_log_probs)
             metrics["epoch"] = epoch
             all_metrics.append(metrics)
+
+            if metrics.get("skipped"):
+                break
 
             # Optional: early stopping if KL too high
             if metrics.get("approx_kl", 0) > 0.1:
