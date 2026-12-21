@@ -69,7 +69,7 @@ def ipo(
         ),
     ] = False,
     gradient_accumulation_steps: Annotated[
-        int, Option("--grad-accum", help="Steps to accumulate before an optimizer step")
+        int, Option("--grad-accum", min=1, help="Steps to accumulate before an optimizer step")
     ] = 1,
     lora_r: Annotated[int | None, Option("--lora-r", help="LoRA rank (enables LoRA if set)")] = None,
     bf16: Annotated[bool, Option("--bf16/--no-bf16", help="Use bfloat16 precision")] = True,

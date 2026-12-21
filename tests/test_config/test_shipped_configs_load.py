@@ -27,11 +27,11 @@ BLOCKED_ON_MISSING_FEATURES = {
     "models/t5_config.yaml",             # the algorithms assume a decoder-only causal LM
 }
 
-POPULATED = [p for p in YAML_FILES if str(p.relative_to(CONFIG_ROOT)) not in BLOCKED_ON_MISSING_FEATURES]
+POPULATED = [p for p in YAML_FILES if p.relative_to(CONFIG_ROOT).as_posix() not in BLOCKED_ON_MISSING_FEATURES]
 
 
 def _relative(path):
-    return str(path.relative_to(CONFIG_ROOT))
+    return path.relative_to(CONFIG_ROOT).as_posix()
 
 
 def test_most_shipped_configs_are_populated():

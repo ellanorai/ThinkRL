@@ -20,6 +20,7 @@ from tqdm import tqdm
 
 from thinkrl.algorithms.copo import COPOAlgorithm, COPOConfig
 from thinkrl.data.loaders import RLHFDataLoader
+from thinkrl.models.actor import Actor
 from thinkrl.utils.logging import get_logger
 
 
@@ -87,6 +88,11 @@ class COPOTrainer:
                 "COPOTrainer requires a prompt dataset: COPO generates the preference pairs it trains on."
             )
 
+        # COPO needs raw hidden states and the HF generation API.
+        if isinstance(model, Actor):
+            model = model.model
+        if isinstance(reference_model, Actor):
+            reference_model = reference_model.model
         config = config or COPOConfig()
         config.hidden_size = self._resolve_hidden_size(model, config.hidden_size)
 
@@ -125,7 +131,7 @@ class COPOTrainer:
         return int(actual)
 
     def train(self) -> dict[str, Any]:
-        """Run `num_iterations` COPO iterations and return the last one's metrics."""
+        """Run `num_iterations` COPO iterations and return metrics from the last successful update."""
         # Checked before the loader is built, not after: RLHFDataLoader shuffles, and
         # RandomSampler raises "num_samples should be a positive integer value" on an
         # empty dataset, which says nothing about COPO needing prompts.
@@ -152,12 +158,14 @@ class COPOTrainer:
                 if completed >= self.args.num_iterations:
                     break
                 prompts = batch["prompt_text"]
-                metrics = self.algorithm.run_iteration(prompts)
+                metrics = self.algorithm.run_iteration(prompts) or metrics
                 completed += 1
                 progress.update(1)
                 logger.info(f"iteration {completed}/{self.args.num_iterations}: {metrics}")
 
         progress.close()
+        if not metrics:
+            raise RuntimeError("COPO produced no preference pairs. Check the reward model and generations.")
         return metrics
 
     def save_model(self, output_dir: str | None = None) -> str:

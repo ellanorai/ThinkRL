@@ -163,7 +163,7 @@ class RewardModel(nn.Module):
         # states in the other dtype.
         base_param = next(self.model.parameters(), None)
         if base_param is not None:
-            self.reward_head = self.reward_head.to(dtype=base_param.dtype)
+            self.reward_head = self.reward_head.to(device=base_param.device, dtype=base_param.dtype)
 
         # Normalization buffers (running mean and std)
         if normalize_reward:
@@ -245,7 +245,7 @@ class RewardModel(nn.Module):
         # Get representation at last valid position (EOS token)
         if attention_mask is not None:
             # Find last non-padded position for each sequence
-            seq_lengths = attention_mask.sum(dim=1) - 1
+            seq_lengths = attention_mask.size(1) - 1 - attention_mask.long().flip(1).argmax(1)
             batch_indices = torch.arange(input_ids.size(0), device=input_ids.device)
             last_hidden = hidden_states[batch_indices, seq_lengths]
         else:
@@ -340,15 +340,21 @@ class RewardModel(nn.Module):
         )
 
     @classmethod
-    def from_pretrained(cls, model_path: str, **kwargs) -> RewardModel:
+    def from_pretrained(cls, model_path: str, *, require_head: bool = False, **kwargs) -> RewardModel:
         """Load a saved RewardModel."""
-        rm = cls(pretrained_model=model_path, **kwargs)
-        # Try to load reward head if it exists
+
         import os
 
         reward_head_path = os.path.join(model_path, "reward_head.pt")
+        if require_head and not os.path.isfile(reward_head_path):
+            if os.path.isdir(model_path):
+                raise FileNotFoundError(f"Missing trained reward head: {reward_head_path}")
+            from huggingface_hub import hf_hub_download
+
+            reward_head_path = hf_hub_download(model_path, "reward_head.pt")
+        rm = cls(pretrained_model=model_path, **kwargs)
         if os.path.exists(reward_head_path):
-            state = torch.load(reward_head_path, weights_only=True)
+            state = torch.load(reward_head_path, map_location="cpu", weights_only=True)
             rm.reward_head.load_state_dict(state["reward_head"])
             if state.get("reward_mean") is not None:
                 rm.reward_mean = state["reward_mean"]

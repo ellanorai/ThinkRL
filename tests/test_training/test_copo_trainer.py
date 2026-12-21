@@ -149,7 +149,7 @@ def test_train_passes_prompt_text_not_token_ids():
     input_ids would fail inside generation."""
     trainer = _trainer(num_iterations=1, prompts_per_iteration=3)
     seen = []
-    trainer.algorithm.run_iteration = lambda prompts: seen.append(list(prompts)) or {}
+    trainer.algorithm.run_iteration = lambda prompts: seen.append(list(prompts)) or {"loss": 1.0}
 
     trainer.train()
 
@@ -157,6 +157,13 @@ def test_train_passes_prompt_text_not_token_ids():
     assert len(seen[0]) == 3
     assert set(seen[0]) <= {f"prompt {i}" for i in range(6)}
     assert all(isinstance(prompt, str) for prompt in seen[0])
+
+
+def test_no_pairs_does_not_report_success():
+    trainer = _trainer()
+    trainer.algorithm.run_iteration = lambda prompts: {}
+    with pytest.raises(RuntimeError, match="no preference pairs"):
+        trainer.train()
 
 
 def test_an_empty_dataset_is_a_clear_error():
@@ -174,3 +181,46 @@ def test_save_model_writes_the_policy_and_the_cfn(tmp_path):
     assert (tmp_path / "copo" / "model.pt").exists()
     assert (tmp_path / "copo" / "cfn.pt").exists()
     assert out.endswith("copo")
+
+
+def test_real_actor_and_reward_checkpoint_with_unequal_completions(tmp_path):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import GPT2Config, GPT2LMHeadModel, GPT2Model, PreTrainedTokenizerFast
+
+    from thinkrl.models.actor import Actor
+    from thinkrl.models.loader import get_model
+    from thinkrl.models.reward_model import RewardModel
+
+    config = GPT2Config(n_layer=1, n_head=1, n_embd=8, vocab_size=8, eos_token_id=1, pad_token_id=0)
+    vocab = {"<pad>": 0, "<eos>": 1, "ask": 2, "yes": 3, "no": 4}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<eos>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>", eos_token="<eos>")
+    reward = RewardModel(GPT2Model(config))
+    reward.save_pretrained(str(tmp_path))
+    loaded = get_model(str(tmp_path), "reward", bf16=False, require_reward_head=True)
+    torch.testing.assert_close(loaded.reward_head.weight, reward.reward_head.weight)
+    actor = Actor(GPT2LMHeadModel(config))
+    trainer = COPOTrainer(
+        model=actor,
+        reward_model=loaded,
+        tokenizer=tokenizer,
+        dataset=PromptDataset(),
+        config=COPOConfig(cfn_batch_size=2, max_new_tokens=2, num_generations_per_prompt=2),
+    )
+    algo = trainer.algorithm
+    assert algo.policy_model is actor.model
+    assert algo.cfn(torch.ones(1, 8, dtype=torch.bfloat16)).dtype == torch.float32
+    assert len(algo.generate_responses(["ask", "ask ask"])) == 2
+    assert tokenizer.padding_side == "right"
+    batch = algo.prepare_batch([{"prompt": "ask", "chosen": "ask yes yes", "rejected": "ask no"}])
+    assert batch["rejected_labels"].tolist() == [[-100, 4, -100]]
+    before = actor.model.transformer.wte.weight.detach().clone()
+    assert len(algo.score_responses(["ask"], [[" yes yes", " no"]])[0]) == 2
+    algo.generate_responses = lambda prompts: [[" yes yes", " no"]]
+    algo.score_responses = lambda prompts, responses: [[1.0, 0.0]]
+    assert torch.isfinite(torch.tensor(algo.run_iteration(["ask"])["loss"]))
+    assert not torch.equal(before, actor.model.transformer.wte.weight)
+    (tmp_path / "reward_head.pt").unlink()
+    with pytest.raises(FileNotFoundError, match="reward_head"):
+        get_model(str(tmp_path), "reward", require_reward_head=True)

@@ -41,7 +41,7 @@ app = typer.Typer(
 def copo(
     model: Annotated[str, Option("--model", "-m", help="Model name or path")],
     dataset: Annotated[str, Option("--dataset", "-d", help="Prompt dataset name or path")],
-    reward_model: Annotated[str, Option("--reward-model", help="Reward model used to score generations (required)")],
+    reward_model: Annotated[str, Option("--reward-model", help="ThinkRL reward checkpoint with reward_head.pt and the policy vocabulary")],
     ref_model: Annotated[
         str | None, Option("--ref-model", help="Reference model (defaults to a frozen copy of --model)")
     ] = None,
@@ -55,7 +55,7 @@ def copo(
     beta: Annotated[float, Option("--beta", help="Preference-loss temperature (the DPO term)")] = 0.1,
     loss_type: Annotated[str, Option("--loss-type", help="Preference loss: sigmoid, hinge, ipo")] = "sigmoid",
     learning_rate: Annotated[float, Option("--learning-rate", "--lr", help="Policy learning rate")] = 5e-7,
-    iterations: Annotated[int, Option("--iterations", help="Number of COPO iterations")] = 10,
+    iterations: Annotated[int, Option("--iterations", min=1, help="Number of COPO iterations")] = 10,
     prompts_per_iteration: Annotated[
         int, Option("--prompts-per-iteration", help="Prompts generated from per iteration")
     ] = 8,
@@ -63,12 +63,12 @@ def copo(
     max_new_tokens: Annotated[int, Option("--max-new-tokens", help="Generation budget per completion")] = 512,
     temperature: Annotated[float, Option("--temperature", help="Sampling temperature; exploration needs > 0")] = 1.0,
     batch_size: Annotated[int, Option("--batch-size", "-b", help="Policy batch size over generated pairs")] = 8,
-    n_epochs: Annotated[int, Option("--n-epochs", help="Passes over the pairs built in one iteration")] = 1,
+    n_epochs: Annotated[int, Option("--n-epochs", min=1, help="Passes over the pairs built in one iteration")] = 1,
     cfn_learning_rate: Annotated[float, Option("--cfn-lr", help="Coin-flipping network learning rate")] = 1e-4,
     cfn_output_dim: Annotated[int, Option("--cfn-output-dim", help="CFN output width (the 'd' in 1/sqrt(N))")] = 20,
     cfn_buffer_size: Annotated[int, Option("--cfn-buffer-size", help="Visited-state replay buffer capacity")] = 20000,
     update_reference_every: Annotated[
-        int, Option("--update-reference-every", help="Iterations between reference-model refreshes")
+        int, Option("--update-reference-every", min=1, help="Iterations between reference-model refreshes")
     ] = 1,
     lora_r: Annotated[int | None, Option("--lora-r", help="LoRA rank (enables LoRA if set)")] = None,
     bf16: Annotated[bool, Option("--bf16/--no-bf16", help="Use bfloat16 precision")] = True,
@@ -89,7 +89,7 @@ def copo(
     chosen/rejected column to read them from.
 
     Example:
-        thinkrl copo -m meta-llama/Llama-3.2-1B -d gsm8k --reward-model OpenAssistant/reward-model-deberta-v3-base
+        thinkrl copo -m meta-llama/Llama-3.2-1B -d gsm8k --reward-model ./reward_checkpoint
         thinkrl copo -m Qwen/Qwen2.5-1.5B -d gsm8k --reward-model my-rm --alpha 0.2 -g 8
     """
     if loss_type not in LOSS_TYPES:
@@ -165,6 +165,7 @@ def copo(
     reward_model_inst = get_model(
         reward_model,
         model_type="reward",
+        require_reward_head=True,
         bf16=bf16,
         trust_remote_code=trust_remote_code,
         device_map=device_map,

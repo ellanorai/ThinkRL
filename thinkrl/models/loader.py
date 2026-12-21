@@ -92,6 +92,12 @@ def _load_from_hf(
     elif model_type == "reward":
         from .reward_model import RewardModel
 
+        require_head = common_kwargs.pop("require_reward_head", False)
+        if require_head or os.path.isfile(os.path.join(model_name_or_path, "reward_head.pt")):
+            common_kwargs.pop("pretrained_model")
+            return RewardModel.from_pretrained(
+                model_name_or_path, require_head=require_head, normalize_reward=normalize_reward, **common_kwargs
+            )
         return RewardModel(normalize_reward=normalize_reward, **common_kwargs)
     elif model_type == "critic":
         from .critic import Critic

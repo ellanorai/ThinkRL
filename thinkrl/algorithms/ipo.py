@@ -111,6 +111,8 @@ class IPOAlgorithm(BaseRLHFAlgorithm):
         )
 
         self.config: IPOConfig = config
+        if config.gradient_accumulation_steps < 1:
+            raise ValueError("gradient_accumulation_steps must be positive")
         self.accum_steps = 0  # Counter for gradient accumulation
 
         if self.ref_model is None:
@@ -287,28 +289,31 @@ class IPOAlgorithm(BaseRLHFAlgorithm):
         loss.backward()
 
         self.accum_steps += 1
-        grad_norm = 0.0
-
-        # Optimization Step
-        if self.accum_steps % self.config.gradient_accumulation_steps == 0:
-            if self.config.clip_grad_norm > 0:
-                grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
-                    self.policy_model.parameters(), self.config.clip_grad_norm
-                )
-                grad_norm = float(grad_norm_tensor.item())
-
-            self.optimizer.step()
-            self.optimizer.zero_grad()
-
-            # Reset accumulation counter if needed, or just let it grow
-            # (Resetting effectively handles the modulo check)
-            self.accum_steps = 0
+        grad_norm = self.flush_gradients() if self.accum_steps == self.config.gradient_accumulation_steps else 0.0
 
         metrics = {k: float(v.item()) if isinstance(v, torch.Tensor) else float(v) for k, v in loss_dict.items()}
         # Only report grad norm on stepping steps, otherwise 0.0
         metrics["grad_norm"] = grad_norm
 
         return metrics
+
+    def flush_gradients(self) -> float:
+        """Average over the actual number of accumulated batches, including a short final group."""
+        if not self.accum_steps:
+            return 0.0
+        assert self.optimizer is not None
+        scale = self.config.gradient_accumulation_steps / self.accum_steps
+        if scale != 1:
+            for param in self.policy_model.parameters():
+                if param.grad is not None:
+                    param.grad.mul_(scale)
+        norm = 0.0
+        if self.config.clip_grad_norm > 0:
+            norm = float(torch.nn.utils.clip_grad_norm_(self.policy_model.parameters(), self.config.clip_grad_norm))
+        self.optimizer.step()
+        self.optimizer.zero_grad()
+        self.accum_steps = 0
+        return norm
 
 
 def create_ipo(

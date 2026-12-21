@@ -97,7 +97,7 @@ class CoinFlippingNetwork(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+        return self.net(x.to(dtype=next(self.net.parameters()).dtype))
 
 
 class ReplayBuffer:
@@ -182,6 +182,8 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         # not be constructed at all, which went unnoticed because the module was
         # unreachable until #90 exported it and had no tests until #132.
         self.config: COPOConfig = config
+        if config.update_reference_every < 1:
+            raise ValueError("update_reference_every must be positive")
 
         # Tokenizer is mandatory for COPO (RM encoding, pairing)
         if self.tokenizer is None:
@@ -230,15 +232,22 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         """Generate multiple responses per prompt to find best/worst pairs."""
         n_samples = self.config.num_generations_per_prompt
 
-        outputs = self.generate_rollouts(
-            prompts,
-            max_new_tokens=self.config.max_new_tokens,
-            temperature=self.config.generation_temperature,
-            top_p=self.config.generation_top_p,
-            num_return_sequences=n_samples,
-            do_sample=True,  # Critical for exploration
-            return_logprobs=False,
-        )
+        # Generation continues from the last column. Restore right padding for scoring.
+        assert self.tokenizer is not None
+        side = getattr(self.tokenizer, "padding_side", "right")
+        try:
+            self.tokenizer.padding_side = "left"
+            outputs = self.generate_rollouts(
+                prompts,
+                max_new_tokens=self.config.max_new_tokens,
+                temperature=self.config.generation_temperature,
+                top_p=self.config.generation_top_p,
+                num_return_sequences=n_samples,
+                do_sample=True,  # Critical for exploration
+                return_logprobs=False,
+            )
+        finally:
+            self.tokenizer.padding_side = side
 
         flat_texts = outputs["text"]
 
@@ -379,7 +388,7 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         last_hidden = outputs.hidden_states[-1]
 
         # Pool EOS token
-        seq_lengths = inputs.attention_mask.sum(dim=1) - 1
+        seq_lengths = inputs.attention_mask.size(1) - 1 - inputs.attention_mask.long().flip(1).argmax(1)
         seq_lengths = torch.clamp(seq_lengths, min=0, max=last_hidden.size(1) - 1)
 
         features = last_hidden[torch.arange(last_hidden.size(0)), seq_lengths]
@@ -446,24 +455,24 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
 
         device = next(self.policy_model.parameters()).device
 
-        chosen_enc = self.tokenizer(chosen_texts, return_tensors="pt", padding=True, truncation=True).to(device)
+        enc = self.tokenizer(chosen_texts + rejected_texts, return_tensors="pt", padding=True, truncation=True).to(
+            device
+        )
+        ids, mask = enc["input_ids"], enc["attention_mask"]
+        labels = ids.masked_fill(mask == 0, -100)
+        prompts = [row.get("prompt", "") for row in batch_data]
+        if any(prompts):
+            prompt_ids = self.tokenizer(prompts, add_special_tokens=False)["input_ids"]
+            lengths = torch.tensor([len(tokens) for tokens in prompt_ids], device=device).repeat(2)
+            if self.tokenizer.bos_token_id is not None:
+                first = ids.gather(1, mask.long().argmax(1, keepdim=True)).squeeze(1)
+                lengths += (first == self.tokenizer.bos_token_id).long()
+            labels.masked_fill_(mask.cumsum(1) <= lengths[:, None], -100)
 
-        rejected_enc = self.tokenizer(rejected_texts, return_tensors="pt", padding=True, truncation=True).to(device)
-
-        # Mask padding
-        chosen_labels = chosen_enc["input_ids"].clone()
-        chosen_labels[chosen_enc["attention_mask"] == 0] = -100
-        rejected_labels = rejected_enc["input_ids"].clone()
-        rejected_labels[rejected_enc["attention_mask"] == 0] = -100
-
-        return {
-            "chosen_input_ids": chosen_enc["input_ids"],
-            "chosen_attention_mask": chosen_enc["attention_mask"],
-            "chosen_labels": chosen_labels,
-            "rejected_input_ids": rejected_enc["input_ids"],
-            "rejected_attention_mask": rejected_enc["attention_mask"],
-            "rejected_labels": rejected_labels,
-        }
+        result = {}
+        for key, tensor in (("input_ids", ids), ("attention_mask", mask), ("labels", labels)):
+            result[f"chosen_{key}"], result[f"rejected_{key}"] = tensor.chunk(2)
+        return result
 
     def compute_loss(self, batch: dict[str, Any]) -> dict[str, Any]:
         """
@@ -521,7 +530,7 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         last_hidden = policy_out.hidden_states[-1]
         chosen_hidden = last_hidden[:batch_size]
 
-        seq_len = chosen_mask.sum(dim=1) - 1
+        seq_len = chosen_mask.size(1) - 1 - chosen_mask.long().flip(1).argmax(1)
         seq_len = torch.clamp(seq_len, min=0, max=chosen_hidden.size(1) - 1)
         chosen_feats = chosen_hidden[torch.arange(batch_size), seq_len]
 

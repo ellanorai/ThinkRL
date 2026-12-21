@@ -296,7 +296,7 @@ class BaseRLHFAlgorithm(ABC):
                 padding = torch.zeros(
                     token_log_probs.size(0), 1, device=token_log_probs.device, dtype=token_log_probs.dtype
                 )
-                return torch.cat([padding, token_log_probs], dim=1)
+                return torch.cat([padding, token_log_probs], dim=1).masked_fill(labels == -100, 0.0)
             else:
                 # HuggingFace raw tuple fallback
                 logits = outputs[0]

@@ -47,5 +47,11 @@ class IPOTrainer(DPOTrainer):
         )
         super().__init__(algorithm=algorithm, **kwargs)
 
+    def train(self) -> dict[str, float]:
+        metrics = super().train()
+        if self.algorithm.accum_steps:
+            metrics["grad_norm"] = self.algorithm.flush_gradients()
+        return metrics
+
 
 __all__ = ["IPOTrainer"]

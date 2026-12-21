@@ -99,3 +99,19 @@ def test_save_model_writes_a_checkpoint(tmp_path):
 
     assert (tmp_path / "ipo" / "model.pt").exists()
     assert out.endswith("ipo")
+
+
+def test_short_accumulation_group_updates_policy():
+    trainer = _trainer(gradient_accumulation_steps=100)
+    policy = trainer.algorithm.policy_model
+    before = [p.detach().clone() for p in policy.parameters()]
+    trainer.train()
+    assert trainer.algorithm.accum_steps == 0
+    assert any(not torch.equal(a, b) for a, b in zip(before, policy.parameters(), strict=True))
+
+
+def test_actor_log_probs_ignore_prompt_and_padding():
+    algorithm = _trainer().algorithm
+    labels = torch.tensor([[-100, -100, 3, -100]])
+    output = (torch.tensor([[-2.0, -3.0, -4.0]]),)
+    assert algorithm.get_log_probs(output, labels).tolist() == [[0.0, 0.0, -3.0, 0.0]]

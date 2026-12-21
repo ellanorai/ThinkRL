@@ -131,6 +131,7 @@ class DPOTrainer:
                 attention_mask[i, : mask.size(0)] = mask
                 prompt_length = min(batch[i].get("prompt_length", 0), seq.size(0))
                 labels[i, prompt_length : seq.size(0)] = seq[prompt_length:]
+            labels.masked_fill_(attention_mask == 0, -100)
             return input_ids, attention_mask, labels
 
         chosen_input_ids, chosen_attention_mask, chosen_labels = pad_side("chosen_input_ids", "chosen_attention_mask")

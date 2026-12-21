@@ -130,14 +130,14 @@ def test_ipo_dry_run_does_not_train(mock_trainer, mock_get_model, mock_dataset, 
 def test_ipo_without_ref_model_clones_the_policy_as_a_real_frozen_reference():
     """The only path real models (not mocks) can exercise: cloning must freeze
     the copy, or the "reference" would drift with every optimizer step."""
-    from transformers import AutoModelForCausalLM
+    from transformers import GPT2Config, GPT2LMHeadModel
 
     with (
         patch("thinkrl.training.ipo_trainer.IPOTrainer") as mock_trainer,
         patch("thinkrl.data.datasets.PreferenceDataset") as mock_dataset,
         patch(
             "thinkrl.models.loader.get_model",
-            return_value=AutoModelForCausalLM.from_pretrained("sshleifer/tiny-gpt2"),
+            return_value=GPT2LMHeadModel(GPT2Config(n_layer=1, n_head=1, n_embd=8, vocab_size=32)),
         ),
         patch("transformers.AutoTokenizer") as mock_tokenizer,
     ):

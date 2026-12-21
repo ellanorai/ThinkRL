@@ -151,6 +151,12 @@ def test_a_single_generation_cannot_form_a_pair(mock_trainer, mock_get_model, mo
     mock_trainer.assert_not_called()
 
 
+def test_reference_update_interval_must_be_positive():
+    result = runner.invoke(app, [*BASE, "--update-reference-every", "0"])
+    assert result.exit_code == 2
+    assert "--update-reference-every" in plain(result.output)
+
+
 def test_greedy_decoding_is_refused(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):
     """The exploration bonus rewards visiting rare states, which needs sampling.
     Temperature 0 makes every generation per prompt identical."""
@@ -179,14 +185,14 @@ def test_copo_dry_run_does_not_train(mock_trainer, mock_get_model, mock_dataset,
 def test_copo_without_ref_model_clones_the_policy_as_a_real_frozen_reference():
     """The only path real models (not mocks) can exercise: cloning must freeze
     the copy, or the "reference" would drift with every optimizer step."""
-    from transformers import AutoModelForCausalLM
+    from transformers import GPT2Config, GPT2LMHeadModel
 
     with (
         patch("thinkrl.training.copo_trainer.COPOTrainer") as mock_trainer,
         patch("thinkrl.data.datasets.RLHFDataset") as mock_dataset,
         patch(
             "thinkrl.models.loader.get_model",
-            return_value=AutoModelForCausalLM.from_pretrained("sshleifer/tiny-gpt2"),
+            return_value=GPT2LMHeadModel(GPT2Config(n_layer=1, n_head=1, n_embd=8, vocab_size=32)),
         ),
         patch("transformers.AutoTokenizer") as mock_tokenizer,
     ):
