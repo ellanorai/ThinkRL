@@ -1,7 +1,10 @@
 """Stream a benchmark subprocess into the notebook's Python output stream."""
 
 import math
+import os
+from queue import Empty, Queue
 import subprocess
+from threading import Thread
 
 
 def duration(seconds):
@@ -10,7 +13,31 @@ def duration(seconds):
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
-def run_live(command, *, cwd, env):
+def stream_lines(stream, idle_timeout):
+    if not idle_timeout:
+        yield from stream
+        return
+    lines = Queue()
+
+    def reader():
+        try:
+            for line in stream:
+                lines.put(line)
+        finally:
+            lines.put(None)
+
+    Thread(target=reader, daemon=True).start()
+    while True:
+        try:
+            line = lines.get(timeout=idle_timeout)
+        except Empty as exc:
+            raise TimeoutError(f"No benchmark output for {idle_timeout} seconds") from exc
+        if line is None:
+            return
+        yield line
+
+
+def run_live(command, *, cwd, env, emit=None, idle_timeout=None):
     # Set these before the child imports tqdm. A terminating newline makes
     # each update readable immediately, including the last item in a batch.
     child_env = dict(
@@ -32,7 +59,7 @@ def run_live(command, *, cwd, env):
         bufsize=1,
     ) as child:
         try:
-            for raw in child.stdout:
+            for raw in stream_lines(child.stdout, idle_timeout):
                 line = raw.strip()
                 if not line:
                     continue
@@ -59,10 +86,17 @@ def run_live(command, *, cwd, env):
                         )
                     else:
                         line = f"{label}  {count}/{total}"
-                print(line, flush=True)
+                if emit is None:
+                    print(line, flush=True)
+                else:
+                    emit(line)
             if child.wait():
                 raise subprocess.CalledProcessError(child.returncode, command)
         except BaseException:
             if child.poll() is None:
-                child.kill()
+                # A Windows venv launcher can own a separate GPU worker process.
+                if os.name == "nt" and idle_timeout:
+                    subprocess.run(["taskkill.exe", "/PID", str(child.pid), "/T", "/F"], capture_output=True)
+                if child.poll() is None:
+                    child.kill()
             raise
