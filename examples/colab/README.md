@@ -1,6 +1,6 @@
 # Test SmolLM2-135M with IPO and Dr.GRPO
 
-Use [the GPU notebook](./ThinkRL_IPO_DrGRPO.ipynb) for the tested GitHub revision.
+Use [the GPU notebook](./ThinkRL_IPO_DrGRPO.ipynb) to load the latest commit on `fix/trainer-audit-colab`. The notebook displays the commit and checks the import path.
 Select a GPU runtime in Google Colab and run all cells.
 
 ## Use local changes
@@ -20,7 +20,7 @@ to test [SmolLM2-135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M) on
 [HellaSwag](https://huggingface.co/datasets/Rowan/hellaswag).
 
 The script saves the base scores first. Each training run starts from the original model.
-Each run uses the same 128 training prompts. The script excludes prompts in the validation split.
+Each run uses the same 128 training prompts. The script excludes matching validation prompts, contexts and source IDs after normalization. It saves the selected training row numbers and the overlap counts.
 
 - **IPO** compares the correct ending with one randomly selected incorrect ending.
   It uses one pair per batch and four batches per update.
@@ -61,7 +61,7 @@ The single extra correct answer for IPO on the normalized metric is insufficient
 
 Install the CUDA build of PyTorch for your computer. Install the dependencies in
 `examples/colab/requirements.txt` and install ThinkRL with `python -m pip install -e .`.
-Use [the GPU notebook](./ThinkRL_IPO_DrGRPO.ipynb) for the tested GitHub revision.
+Use [the GPU notebook](./ThinkRL_IPO_DrGRPO.ipynb) to load the latest commit on `fix/trainer-audit-colab`. The notebook displays the commit and checks the import path.
 Select a GPU runtime in Google Colab and run all cells.
 
 ## Use local changes

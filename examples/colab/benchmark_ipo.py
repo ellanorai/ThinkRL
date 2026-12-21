@@ -6,8 +6,11 @@ import gc
 from importlib.metadata import version
 import json
 import math
+import os
 from pathlib import Path
 import random
+import re
+import unicodedata
 
 from benchmark_dr_grpo import train_dr_grpo
 from huggingface_hub import hf_hub_download
@@ -48,14 +51,20 @@ def load_task(manager):
     )["hellaswag"]
 
 
-def make_pairs(task, tokenizer, count, held_out):
+def normalized(text):
+    return re.sub(r"[^\w]+", "", unicodedata.normalize("NFKC", text).casefold())
+
+
+def make_pairs(task, tokenizer, count, validation):
     """Select one incorrect ending for each correct ending. Keep complete answers."""
     rng = random.Random(SEED)
     rows = task.training_docs()
+    blocked = {key: {normalized(v) for v in validation[key] if v} for key in ("query", "ctx", "source_id")}
     pairs = []
+    selected = []
     for i in rng.sample(range(len(rows)), len(rows)):
         row = rows[i]
-        if row["query"] in held_out:
+        if any(row[key] and normalized(row[key]) in values for key, values in blocked.items()):
             continue
         prompt = tokenizer.encode(row["query"], add_special_tokens=False)
         gold = int(row["label"])
@@ -70,9 +79,18 @@ def make_pairs(task, tokenizer, count, held_out):
             pair[side + "_attention_mask"] = [1] * len(ids)
         if max(len(pair[k + "_input_ids"]) for k in ("chosen", "rejected")) > 256:
             continue
+        selected.append(i)
         pairs.append(pair)
         if len(pairs) == count:
-            return pairs
+            subset = rows.select(selected)
+            overlaps = {
+                key: len(values.intersection(normalized(v) for v in subset[key] if v))
+                for key, values in blocked.items()
+            }
+            if any(overlaps.values()):
+                raise RuntimeError(f"Training and validation overlap: {overlaps}")
+            print("Validation overlap", overlaps, flush=True)
+            return pairs, {"training_rows": selected, "validation_overlap": overlaps}
     raise ValueError(f"Only {len(pairs)} usable training pairs")
 
 
@@ -149,11 +167,12 @@ def run(output, train_pairs, eval_size, algorithm):
         "versions": {p: version(p) for p in ("lm_eval", "torch", "transformers", "datasets")},
     }
 
+    pairs, report["split_audit"] = make_pairs(task, tokenizer, train_pairs, validation)
+    report["thinkrl_revision"] = os.environ.get("THINKRL_REVISION")
     print("1. Evaluate the base model", flush=True)
     base = evaluate(policy, tokenizer, manager, task, indices)
     report["base"] = base
     (output / "base.json").write_text(json.dumps(report, indent=2))
-    pairs = make_pairs(task, tokenizer, train_pairs, set(validation["query"]))
     del policy
     methods = {"ipo": train_ipo, "dr_grpo": train_dr_grpo}
     for name in methods if algorithm == "both" else [algorithm]:
