@@ -141,6 +141,7 @@ def summarize(answers, eval_targets, indices, scoring, elapsed, label):
 
 
 def main():
+    print("Loading ThinkRL and evaluation libraries...", flush=True)
     from gsm8k_trainers import METHODS, fit
 
     parser = argparse.ArgumentParser()
@@ -197,6 +198,7 @@ def main():
         )
         return pq.read_table(path).to_pylist()
 
+    print("Loading GSM8K training and test data...", flush=True)
     train_all, test_all = read_split("train"), read_split("test")
     rows = select_rows(train_all, test_all, args.train_size, args.eval_size, args.seed)
     print(
@@ -236,6 +238,7 @@ def main():
             )
             for i, p in enumerate(eval_prompts)
         ]
+        print(f"Evaluating {label} on {len(requests)} questions", flush=True)
         answers = backend.generate_until(requests)
         elapsed = round(time.time() - t0, 1)
         if label == "BASE" and report["model_revision"]:
@@ -354,6 +357,7 @@ def main():
     model.config.use_cache = True
     updates = []
     handle = optimizer.register_step_post_hook(lambda *_: updates.append(1))
+    print(f"Training {name} on {len(dataset)} questions", flush=True)
     fit(args, model, tok, dataset, [train_all[i]["answer"] for i in rows["train"]], reward_fn, optimizer, gen_cfg)
     handle.remove()
     train_seconds = round(time.time() - t_train, 1)

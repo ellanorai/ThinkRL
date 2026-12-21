@@ -4,6 +4,7 @@ from typing import Any, Union
 
 import torch
 import torch.nn as nn
+from tqdm import tqdm
 from transformers import GenerationConfig, PreTrainedTokenizer
 
 from thinkrl.algorithms.star import STaRAlgorithm, STaRConfig
@@ -174,7 +175,7 @@ class STaRTrainer:
 
         successful_samples = []
 
-        for batch in dataloader:
+        for batch in tqdm(dataloader, desc="STaR collection"):
             prompts = batch["prompt_text"]
             targets = batch.get("target", None)
 
@@ -285,7 +286,7 @@ class STaRTrainer:
         self.model.train()
 
         bs = self.config.train_batch_size
-        for step in range(steps):
+        for step in tqdm(range(steps), desc="STaR training"):
             # Permutation-based sampling: cycle through data, reshuffle each epoch
             if step % len(collected_data) == 0:
                 perm = torch.randperm(len(collected_data))
