@@ -776,6 +776,7 @@ class COPOLoss(nn.Module):
         cfn_output_dim: int = 20,
         loss_type: str = "sigmoid",
         max_importance_weight: float = 10.0,
+        max_exploration_bonus: float | None = None,
     ):
         """
         Initialize COPO loss.
@@ -793,6 +794,9 @@ class COPOLoss(nn.Module):
         if max_importance_weight < 1:
             raise ValueError("max_importance_weight must be at least one")
         self.max_importance_weight = max_importance_weight
+        if max_exploration_bonus is not None and max_exploration_bonus < 0:
+            raise ValueError("max_exploration_bonus must be nonnegative")
+        self.max_exploration_bonus = max_exploration_bonus
         self.cfn_output_dim = cfn_output_dim
         self.loss_type = loss_type
 
@@ -839,6 +843,8 @@ class COPOLoss(nn.Module):
             cfn_model.eval()
             with torch.no_grad():
                 bonus = cfn_model(sample_features).norm(dim=1) / self.cfn_output_dim**0.5
+                if self.max_exploration_bonus is not None:
+                    bonus = bonus.clamp_max(self.max_exploration_bonus)
             # Truncate extreme importance weights before exponentiation.
             ratio = sample_log_ratio.float().clamp(max=math.log(self.max_importance_weight)).exp()
             exploration_loss = -self.alpha * (bonus * ratio).mean()

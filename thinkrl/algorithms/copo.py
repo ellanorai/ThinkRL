@@ -16,6 +16,7 @@ Author: EllanorAI
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 import copy
 from dataclasses import dataclass
 import random
@@ -27,6 +28,7 @@ from torch.optim import Optimizer
 from torch.utils.data import DataLoader, Dataset
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
+from thinkrl.algorithms.policy_update import PolicyUpdate, step_policy
 from thinkrl.models.loss import COPOLoss
 from thinkrl.utils.logging import get_logger
 
@@ -45,6 +47,7 @@ class COPOConfig:
     # Alpha controls the strength of the exploration bonus (see Table 3 in paper)
     alpha: float = 0.1
     max_importance_weight: float = 10.0
+    max_exploration_bonus: float | None = None
 
     # CFN Parameters (Table 4 in paper)
     cfn_learning_rate: float = 1e-4
@@ -165,6 +168,8 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         config: COPOConfig | None = None,
         optimizer: Optimizer | None = None,
         tokenizer: Any | None = None,
+        response_scorer: Callable[[str, str], float] | None = None,
+        feature_encoder: nn.Module | None = None,
         **kwargs,
     ):
         config = config or COPOConfig()
@@ -194,8 +199,9 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
             raise ValueError("COPO requires a tokenizer to be passed to the constructor.")
 
         self.reward_model = reward_model
-        if self.reward_model is None:
-            raise ValueError("COPO requires a reward model to score generations.")
+        self.response_scorer = response_scorer
+        if self.reward_model is None and self.response_scorer is None:
+            raise ValueError("COPO requires a reward model or response scorer to score generations.")
 
         # Ensure ref_model exists
         if self.ref_model is None:
@@ -205,8 +211,8 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         # Freeze reference model and reward model
         self.ref_model.eval()
         self.ref_model.requires_grad_(False)
-        self.reward_model.eval()
-        self.reward_model.requires_grad_(False)
+        if self.reward_model is not None:
+            self.reward_model.eval().requires_grad_(False)
 
         # Initialize CFN
         self.cfn = CoinFlippingNetwork(
@@ -221,7 +227,7 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         self.cfn_buffer = ReplayBuffer(self.config.cfn_buffer_size, self.config.cfn_output_dim)
         self.original_pairs: dict[str, tuple[str, str]] = {}
         # Reuse a frozen matching reward backbone to avoid another model on the GPU.
-        encoder = getattr(self.reward_model, "model", None)
+        encoder = feature_encoder if feature_encoder is not None else getattr(self.reward_model, "model", None)
         if getattr(getattr(encoder, "config", None), "hidden_size", None) != config.hidden_size:
             encoder = copy.deepcopy(self.ref_model)
         self.feature_encoder = encoder.eval().requires_grad_(False)
@@ -231,13 +237,15 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
             beta=self.config.beta,
             alpha=self.config.alpha,
             max_importance_weight=self.config.max_importance_weight,
+            max_exploration_bonus=self.config.max_exploration_bonus,
             cfn_output_dim=self.config.cfn_output_dim,
             loss_type=self.config.loss_type,
         )
 
         self.iteration_count = 0
-        self.accumulated_loss = 0.0
-        self.steps_since_update = 0
+        self.update = PolicyUpdate(
+            self.policy_model, self.optimizer, config.gradient_accumulation_steps, config.clip_grad_norm
+        )
 
     def generate_responses(self, prompts: list[str]) -> list[list[str]]:
         """Generate multiple responses per prompt to find best/worst pairs."""
@@ -281,7 +289,12 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         return grouped_responses
 
     def score_responses(self, prompts: list[str], responses: list[list[str]]) -> list[list[float]]:
-        """Score generated responses using the reward model."""
+        """Rank responses with a task verifier when available, or the learned model."""
+        if self.response_scorer is not None:
+            return [
+                [self.response_scorer(prompt, response) for response in group]
+                for prompt, group in zip(prompts, responses, strict=True)
+            ]
         all_scores = []
         flat_inputs = []
 
@@ -460,7 +473,7 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
             preds = self.cfn(batch_feats)
             loss = loss_fn(preds, targets)
             loss.backward()
-            self.cfn_optimizer.step()
+            step_policy(self.cfn, self.cfn_optimizer, self.config.clip_grad_norm)
             total_loss += loss.item()
 
         avg_loss = total_loss / n_updates if n_updates > 0 else 0.0
@@ -543,25 +556,7 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         loss_dict = self.compute_loss(batch)
         loss = loss_dict["loss"]
 
-        # Scale for accumulation
-        loss = loss / self.config.gradient_accumulation_steps
-        loss.backward()
-
-        self.accumulated_loss += loss.item()
-        self.steps_since_update += 1
-
-        grad_norm = 0.0
-
-        # Update weights if accumulation steps reached
-        if self.steps_since_update >= self.config.gradient_accumulation_steps:
-            if self.config.clip_grad_norm > 0:
-                grad_norm = torch.nn.utils.clip_grad_norm_(self.policy_model.parameters(), self.config.clip_grad_norm)
-
-            self.optimizer.step()
-            self.optimizer.zero_grad()
-            self.steps_since_update = 0
-            self.accumulated_loss = 0.0
-
+        grad_norm = self.update.backward(loss)
         metrics = {k: float(v.item()) if isinstance(v, torch.Tensor) else float(v) for k, v in loss_dict.items()}
         metrics["grad_norm"] = float(grad_norm)
         return metrics
@@ -604,13 +599,8 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
                 # FIX: use update_dict instead of update
                 self.metrics_tracker.update_dict(metrics)
 
-        # Gradient Accumulation Cleanup
-        if self.steps_since_update > 0:
-            if self.config.clip_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(self.policy_model.parameters(), self.config.clip_grad_norm)
-            self.optimizer.step()
-            self.optimizer.zero_grad()
-            self.steps_since_update = 0
+        # Average a partial group by its actual size before updating the reference.
+        self.update.flush()
 
         # 6. Update Reference
         if self.iteration_count % self.config.update_reference_every == 0:

@@ -331,7 +331,19 @@ class GRPOTrainer:
                         loss_val = loss_val.item()
                     reward_val = rewards.mean().item()
 
-                    logger.info(f"Step {step}: Loss={loss_val:.4f}, Reward={reward_val:.4f}")
+                    diagnostics = " ".join(
+                        f"{key}={step_metrics[key]:.5g}"
+                        for key in (
+                            "grad_norm",
+                            "critic_grad_norm",
+                            "clip_frac",
+                            "approx_kl",
+                            "mean_value",
+                            "mean_return",
+                        )
+                        if key in step_metrics
+                    )
+                    logger.info(f"Step {step}: Loss={loss_val:.4f}, Reward={reward_val:.4f} {diagnostics}".rstrip())
                     progress_bar.set_postfix({"loss": f"{loss_val:.3f}", "reward": f"{reward_val:.3f}"})
 
                 inspector.maybe_show(step, prompts_text, completions_text, rewards)

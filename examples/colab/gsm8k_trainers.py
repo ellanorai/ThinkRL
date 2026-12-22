@@ -8,7 +8,6 @@ from transformers import AutoModel
 
 from thinkrl.algorithms import ALGORITHMS, CONFIGS
 from thinkrl.models.critic import Critic
-from thinkrl.models.reward_model import RewardModel
 from thinkrl.training.copo_trainer import COPOTrainer, COPOTrainerConfig
 from thinkrl.training.dapo_trainer import DAPOTrainer
 from thinkrl.training.dpo_trainer import DPOTrainer, DPOTrainerConfig
@@ -24,7 +23,6 @@ from thinkrl.training.prime_trainer import PRIMETrainer
 from thinkrl.training.reinforce_pp_trainer import ReinforcePPTrainer
 from thinkrl.training.reinforce_trainer import REINFORCETrainer
 from thinkrl.training.rloo_trainer import RLOOTrainer
-from thinkrl.training.rm_trainer import RMConfig, RMTrainer
 from thinkrl.training.star_trainer import STaRTrainer
 from thinkrl.training.vapo_trainer import VAPOTrainer
 
@@ -71,10 +69,42 @@ def preference_pairs(dataset, solutions, tok, seed):
     return pairs
 
 
+def gsm8k_scorer(dataset, eos, strict):
+    """Use only the prompt's training target, without a learned ranker or format reward."""
+    from benchmark_gsm8k_lora import grade
+
+    targets = {row["prompt_text"]: row["target"] for row in dataset}
+
+    def score(prompt, response):
+        answer = response.removesuffix(eos) if eos else response
+        return float(grade(answer, targets[prompt], strict)[0])
+
+    return score
+
+
+def configure_math(name, config):
+    """Task-specific choices for sparse terminal rewards, separate from library defaults."""
+    if name == "ppo":
+        config.gamma = config.gae_lambda = 1.0
+        return dict(gamma=config.gamma, gae_lambda=config.gae_lambda)
+    if name == "copo":
+        # At policy == reference, the preference gradient magnitude is beta/2.
+        config.alpha = config.beta / 4
+        config.max_exploration_bonus = 1.0
+        return dict(
+            ranker="training_target",
+            alpha=config.alpha,
+            beta=config.beta,
+            max_exploration_bonus=config.max_exploration_bonus,
+        )
+    return {}
+
+
 def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
     name = args.algorithm
     n = len(dataset)
     config = CONFIGS[name]()
+    math_settings = configure_math(name, config)
     for field, value in dict(
         learning_rate=args.lr,
         group_size=args.group_size,
@@ -100,7 +130,7 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
         return copy.deepcopy(model).requires_grad_(False).eval()
 
     def backbone():
-        # Only the scalar head is trained. Keep it in fp32 for AdamW.
+        # Reuse frozen features for the critic or COPO visit counts.
         revision = getattr(args, "model_revision", "main")
         encoder = AutoModel.from_pretrained(args.model, revision=revision, torch_dtype=torch.float32)
         return encoder.requires_grad_(False).to(device)
@@ -109,20 +139,14 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
         pairs = preference_pairs(dataset, solutions, tok, args.seed)
         if name == "copo":
             tok.padding_side = "right"
-            reward = RewardModel(backbone()).to(device)
-            RMTrainer(
-                model=reward,
-                tokenizer=tok,
-                train_dataset=pairs,
-                device=device,
-                args=RMConfig(per_device_train_batch_size=1),
-            ).train()
+            score = gsm8k_scorer(dataset, tok.eos_token, getattr(args, "scoring", "legacy") == "strict")
             config.batch_size = 1
             config.cfn_batch_size = args.group_size
             trainer = COPOTrainer(
                 model=model,
                 reference_model=reference(),
-                reward_model=reward,
+                response_scorer=score,
+                feature_encoder=backbone(),
                 tokenizer=tok,
                 dataset=dataset,
                 config=config,
@@ -136,7 +160,7 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
                     tok.decode(pair["rejected_input_ids"][start:]),
                 )
             trainer.train()
-            return
+            return math_settings
         loop = dict(train_dataset=pairs, args=DPOTrainerConfig(per_device_train_batch_size=1))
         if name == "dpo":
             algorithm = ALGORITHMS[name](model, reference(), optimizer=optimizer, config=config)
@@ -170,3 +194,4 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
             param.requires_grad_(policy_param.requires_grad)
     options = {} if name in ("kto", "reinforce_pp") else dict(inspect_every=args.inspect_every, inspect_samples=1)
     trainer.train(steps=n, batch_size=1, log_interval=max(1, n // 16), **options)
+    return math_settings

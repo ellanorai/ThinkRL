@@ -9,6 +9,7 @@ Author: EllanorAI
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import os
 from typing import Any
@@ -78,6 +79,8 @@ class COPOTrainer:
         config: COPOConfig | None = None,
         optimizer: Optimizer | None = None,
         args: COPOTrainerConfig | None = None,
+        response_scorer: Callable[[str, str], float] | None = None,
+        feature_encoder: nn.Module | None = None,
     ):
         if tokenizer is None:
             raise ValueError(
@@ -100,6 +103,8 @@ class COPOTrainer:
             policy_model=model,
             reference_model=reference_model,
             reward_model=reward_model,
+            response_scorer=response_scorer,
+            feature_encoder=feature_encoder,
             config=config,
             optimizer=optimizer,
             tokenizer=tokenizer,

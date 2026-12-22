@@ -423,7 +423,9 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
             "lm_loss": lm_loss,
             "entropy_loss": entropy_loss,
             "clip_frac": metrics_policy["clip_frac"],
-            "approx_kl": 0.5 * ((new_log_probs - old_log_probs) ** 2).mean().detach(),  # Re-compute simpler KL
+            "approx_kl": 0.5
+            * ((new_log_probs - old_log_probs).square() * token_mask).sum().detach()
+            / token_mask.sum().clamp_min(1),
             "mean_advantage": advantages[token_mask].mean(),
             "mean_return": returns[token_mask].mean(),
             "mean_value": new_values[token_mask].mean(),
@@ -442,10 +444,12 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
         loss.backward()
 
         if self.optimizer:
-            step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
+            loss_dict["grad_norm"] = step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
 
         if self.value_optimizer and self.value_model:
-            step_policy(self.value_model, self.value_optimizer, self.config.clip_grad_norm)
+            loss_dict["critic_grad_norm"] = step_policy(
+                self.value_model, self.value_optimizer, self.config.clip_grad_norm
+            )
 
         return {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()}
 

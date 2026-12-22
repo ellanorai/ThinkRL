@@ -16,10 +16,10 @@ Leave the terminal open. On Windows the launcher requests that the system stay a
 Keep the machine powered and the lid open. The launcher checks the GPU, versions, rows and prompt hash.
 Each method must pass a short controlled reward check before the full queue.
 The queue runs DAPO, GRPO, GSPO, RLOO, REINFORCE++ and KTO in separate processes with live progress.
-It uses the 128/250 split, group size 2, seed 42, a 256-token limit and legacy rewards.
+It uses the 128/250 split, group size 2, seed 42, a 256-token limit and binary numeric rewards with legacy parsing.
 Each launch creates a separate directory. The first successful evaluation measures the base on the 4060.
 Later jobs reuse that score. The CSV shows the difference from the historical 3050 base separately.
-Old and new scores can differ because of sampling, grading, hardware and algorithm changes.
+Old and new scores can differ because of sampling, grading, rewards, hardware and algorithm changes.
 
 Send the single `outputs/gsm8k-4060-*.zip` printed at the end. It contains comparison.csv, individual score files,
 decoded answers in JSONL files, the check results and logs. No model weights are saved. Failed checks skip only that method.
@@ -47,13 +47,14 @@ prompt hash, selected rows and a check for changes to the LoRA parameters.
 | `prime`, `kto` | PRIME trains a separate LoRA process reward model using binary feedback. KTO converts scores to labels. |
 | `papo` | This tests text masking only. GSM8K has no images. |
 | `dpo`, `ipo`, `orpo` | Each training solution is paired with a copy whose final number differs by one. |
-| `copo` | A reward head learns from these synthetic pairs. It scores generated answers. |
+| `copo` | A numeric verifier ranks generated answers and both synthetic responses against the training target. The frozen encoder supplies count features. |
 
 The same test rows support all methods. Training costs and access to worked solutions differ.
 Synthetic pairs are a basic integration check. They do not represent human preferences.
 Strict scoring checks the last line for `####` and the correct number. Legacy scoring allows
-a numeric fallback and adds a format bonus for online training except PRIME. Use `--format-bonus 0`
-to isolate the bonus while keeping the legacy parser. Compare runs with the same scoring and grader version.
+a numeric fallback. Both modes default to binary rewards. Wrong answers receive zero even if they use the marker.
+The optional `--format-bonus` applies only to correct, formatted responses on supported online trainers.
+Use the same scoring, reward and grader versions for comparisons. See the [CPU stability investigation](CPU_STABILITY.md).
 The notebook uses Qwen2.5-0.5B-Instruct. Use the same settings across the runs you compare.
 
 ### Base scores

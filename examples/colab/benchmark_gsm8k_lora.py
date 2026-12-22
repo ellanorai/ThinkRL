@@ -62,6 +62,12 @@ def grade(response, target, strict=False):
     return int(pred is not None and Decimal(pred) == Decimal(target)), int(has_format)
 
 
+def verified_reward(response, target, strict=False, bonus=0.0):
+    """Never reward presentation alone. Keep evaluation independent of shaping."""
+    correct, formatted = grade(response, target, strict)
+    return correct * (1.0 + bonus * formatted), correct, formatted
+
+
 def update_groups(stats, scores, size):
     for start in range(0, len(scores), size):
         group = scores[start : start + size]
@@ -159,7 +165,9 @@ def main():
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--inspect-every", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--format-bonus", type=float, default=None, help="Override legacy format reward")
+    parser.add_argument(
+        "--format-bonus", type=float, default=None, help="Optional bonus for correct formatted answers only"
+    )
     parser.add_argument("--base-only", action="store_true", help="Evaluate without training")
     parser.add_argument("--base-mode", choices=["auto", "session", "fresh"], default="auto")
     parser.add_argument("--base-cache", type=Path, default=Path("outputs/base-cache"))
@@ -174,10 +182,10 @@ def main():
         parser.error("Use positive settings and group size >= 2")
     name = args.algorithm
     strict = args.scoring == "strict"
-    bonus = 0.0 if strict or name == "prime" else 0.1
+    bonus = 0.0
     if args.format_bonus is not None:
-        if strict or name == "prime" or not 0 <= args.format_bonus <= 1:
-            parser.error("--format-bonus requires legacy non-PRIME scoring and a value in [0, 1]")
+        if strict or name in {"prime", "copo", "ipo", "orpo", "dpo"} or not 0 <= args.format_bonus <= 1:
+            parser.error("--format-bonus requires a supported online legacy trainer and a value in [0, 1]")
         bonus = args.format_bonus
 
     from huggingface_hub import hf_hub_download
@@ -280,6 +288,7 @@ def main():
         "rows": rows,
         "hyperparams": {
             "format_bonus": bonus,
+            "reward_rule": "correct_only_v2" if name not in {"ipo", "dpo", "orpo"} else "preference_pairs",
             "train_size": len(rows["train"]),
             "eval_size": len(rows["test"]),
             "group_size": args.group_size,
@@ -345,20 +354,35 @@ def main():
             }
         )
 
-    stats = dict(hits=0, formatted=0, samples=0, mixed_groups=0, groups=0, reward_sum=0.0, format_only=0)
+    stats = dict(
+        hits=0, formatted=0, samples=0, mixed_groups=0, groups=0, reward_sum=0.0, format_only=0, wrong_formatted=0
+    )
+
+    # Per-rollout aggregates expose shortening and repeated answers without storing training text.
+    rollout_stats = []
 
     def reward_fn(prompts, completions, targets):
         scores = []
         for comp, tgt in zip(completions, targets, strict=True):
-            c, f = grade(comp, tgt, strict)
-            r = float(c) + bonus * float(f)
+            r, c, f = verified_reward(comp, tgt, strict, bonus)
             stats["hits"] += c
             stats["formatted"] += f
             stats["format_only"] += int(not c and r > 0)
+            stats["wrong_formatted"] += int(not c and f)
             stats["samples"] += 1
             stats["reward_sum"] += r
             scores.append(r)
         update_groups(stats, scores, args.group_size)
+        if scores:
+            texts = [text.strip() for text in completions]
+            rollout_stats.append(
+                dict(
+                    samples=len(scores),
+                    mean_chars=sum(map(len, texts)) / len(scores),
+                    unique_answers=len(set(texts)),
+                    mean_reward=sum(scores) / len(scores),
+                )
+            )
         return torch.tensor(scores, dtype=torch.float32)
 
     lora_snapshot = {n: p.detach().float().cpu().clone() for n, p in model.named_parameters() if p.requires_grad}
@@ -387,7 +411,10 @@ def main():
     updates = []
     handle = optimizer.register_step_post_hook(lambda *_: updates.append(1))
     print(f"Training {name} on {len(dataset)} questions", flush=True)
-    fit(args, model, tok, dataset, [train_all[i]["answer"] for i in rows["train"]], reward_fn, optimizer, gen_cfg)
+    method_settings = fit(
+        args, model, tok, dataset, [train_all[i]["answer"] for i in rows["train"]], reward_fn, optimizer, gen_cfg
+    )
+    report["hyperparams"].update(method_settings or {})
     handle.remove()
     train_seconds = round(time.time() - t_train, 1)
     peak_mib = round(torch.cuda.max_memory_allocated() / 1024**2)
@@ -415,6 +442,7 @@ def main():
             "mean_reward": stats["reward_sum"] / max(1, stats["samples"]),
         }
     )
+    stats["rollouts"] = rollout_stats
     if not stats["samples"]:
         stats = {
             k: stats[k]

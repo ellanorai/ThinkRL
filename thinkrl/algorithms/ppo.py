@@ -332,8 +332,8 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
             "clip_frac": policy_metrics["clip_fraction"],
             "approx_kl": policy_metrics["approx_kl"],
             "mean_advantage": advantages.masked_fill(~token_mask, 0).sum() / token_mask.sum().clamp_min(1),
-            "mean_return": returns.mean(),
-            "mean_value": new_values.mean(),
+            "mean_return": (returns * token_mask).sum() / token_mask.sum().clamp_min(1),
+            "mean_value": (new_values * token_mask).sum() / token_mask.sum().clamp_min(1),
         }
 
     def training_step(self, batch: dict[str, torch.Tensor]) -> dict[str, float]:
@@ -353,11 +353,13 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
         # Clipping & Stepping
         # Policy
         if self.optimizer:
-            step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
+            loss_dict["grad_norm"] = step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
 
         # Value (if separate)
         if self.value_optimizer and self.value_model:
-            step_policy(self.value_model, self.value_optimizer, self.config.clip_grad_norm)
+            loss_dict["critic_grad_norm"] = step_policy(
+                self.value_model, self.value_optimizer, self.config.clip_grad_norm
+            )
 
         return {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()}
 
