@@ -17,9 +17,15 @@ from peft import LoraConfig, get_peft_model
 def test_lora(name, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples/colab"))
     from gsm8k_trainers import fit
+    from transformers import AutoModel
 
-    if not torch.cuda.is_available() and name not in {"grpo", "dapo", "gspo", "rloo", "kto", "reinforce_pp"}:
-        pytest.skip("This trainer uses the CUDA setup")
+    load_backbone = AutoModel.from_pretrained
+
+    def pinned(*args, **kwargs):
+        assert kwargs["revision"] == "rev_stub"
+        return load_backbone(*args, **kwargs)
+
+    monkeypatch.setattr(AutoModel, "from_pretrained", pinned)
     torch.manual_seed(42)
     cfg = LlamaConfig(
         vocab_size=32,
@@ -84,6 +90,7 @@ def test_lora(name, tmp_path, monkeypatch):
     args = SimpleNamespace(
         algorithm=name,
         model=str(tmp_path),
+        model_revision="rev_stub",
         seed=42,
         lr=0.001,
         group_size=group_size,

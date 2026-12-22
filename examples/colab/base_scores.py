@@ -8,7 +8,11 @@ from tempfile import NamedTemporaryFile
 
 def evaluation_key(report):
     return {
-        "version": 1,
+        "version": 2,
+        "grader_version": report.get("grader_version"),
+        "eos_token": report.get("eos_token"),
+        "torch": report["versions"]["torch"],
+        "gpu": report["gpu"],
         "model": report["model"],
         "model_revision": report["model_revision"],
         "dataset": report["dataset"],
@@ -44,8 +48,8 @@ def valid(record, key):
         hits = base["correct_rows"]
         return (
             record["key"] == key
-            and bool(record["gpu"])
-            and bool(record["torch"])
+            and record["gpu"] == key["gpu"]
+            and record["torch"] == key["torch"]
             and base["total"] == len(key["rows"]) > 0
             and set(hits) <= set(key["rows"])
             and len(set(hits)) == len(hits) == base["correct"]
@@ -71,7 +75,7 @@ def save_record(folder, report):
 
 
 def resolve_base(report, evaluate, session, bundled, mode):
-    """Prefer a fresh runtime result over a bundled cross-device baseline."""
+    """Prefer a runtime result over a bundled record with the same evaluation key."""
     key = evaluation_key(report)
     if not key["model_revision"]:
         mode = "fresh"
@@ -87,6 +91,14 @@ def resolve_base(report, evaluate, session, bundled, mode):
                 print(f"Reusing {source} base score from {record['gpu']} (torch {record['torch']})", flush=True)
                 report["base_source"] = dict(source=source, gpu=record["gpu"], torch=record["torch"])
                 report["base"] = record["base"]
+                other = "legacy" if report["scoring"] == "strict" else "strict"
+                other_key = evaluation_key(dict(report, scoring=other))
+                try:
+                    alternate = json.loads(score_path(folder, other_key).read_text(encoding="utf8"))
+                except (OSError, ValueError):
+                    alternate = {}
+                if valid(alternate, other_key):
+                    report[f"base_{other}"] = alternate["base"]
                 return
     report["base_source"] = dict(source="fresh", gpu=report["gpu"], torch=report["versions"]["torch"])
     report["base"] = evaluate()

@@ -63,3 +63,20 @@ def test_two_scores_from_same_completions():
     data = (["#### 12", "still calculating 23", "#### 10"], ["12", "23", "9"], [22, 3, 14])
     assert summarize(*data, "strict", 1, "BASE")["correct_rows"] == [22]
     assert summarize(*data, "legacy", 1, "BASE")["correct_rows"] == [22, 3]
+
+
+def test_numeric_rules_and_group_statistics():
+    runner = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/colab/benchmark_gsm8k_lora.py"))
+    score = runner["grade"]
+    for strict in (True, False):
+        for value, target in [("-$5", "-5"), ("$-5", "-5"), (".5", "0.5"), ("1,234.50", "1234.50"), ("42%", "42")]:
+            assert score("#### " + value, target, strict) == (1, 1)
+        assert score("#### 1,2,3", "123", strict) == (0, 0)
+        assert score("#### 42\n#### 43", "42", strict) == (0, 1)
+        assert score("#### abc\n42", "42", strict) == (0, 0)
+    assert score("On 2024-01-05", "-5") == (0, 0)
+    assert score("incorrect 1,2,3", "3") == (0, 0)
+    assert score("Final $-5.", "-5") == (1, 0)
+    stats = dict(groups=0, mixed_groups=0)
+    runner["update_groups"](stats, [1, 1, 0, 0, 1, 0], 2)
+    assert stats == dict(groups=3, mixed_groups=1)

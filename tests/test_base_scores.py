@@ -40,7 +40,7 @@ def test_cross_algorithm_cache(cache, tmp_path):
     session, bundled = tmp_path / "session", tmp_path / "bundled"
     saved = report()
     cache.resolve_base(saved, evaluate, bundled, session, "auto")
-    new = dict(report(), algorithm="star", gpu="T4")
+    new = dict(report(), algorithm="star")
     cache.resolve_base(new, unexpected, session, bundled, "auto")
     assert new["base_source"] == dict(source="bundled", gpu="3050", torch="2.7")
     cache.resolve_base(new, evaluate, session, bundled, "session")
@@ -55,6 +55,10 @@ def test_cross_algorithm_cache(cache, tmp_path):
     "change",
     [
         {"model": "Other"},
+        {"gpu": "T4"},
+        {"grader_version": 2},
+        {"eos_token": "stop"},
+        {"versions": dict(report()["versions"], torch="new")},
         {"model_revision": "different"},
         {"data_revision": "new"},
         {"scoring": "legacy"},
@@ -85,3 +89,12 @@ def test_broken_cache_and_unversioned_model(cache, tmp_path):
     assert not cache.valid(
         dict(cache.make_record(r), base=dict(evaluate(), correct_rows=[123])), cache.evaluation_key(r)
     )
+
+
+def test_cached_legacy_run_includes_strict_score(cache, tmp_path):
+    saved = report()
+    cache.save_record(tmp_path, dict(saved, base=evaluate()))
+    legacy = dict(saved, scoring="legacy")
+    cache.save_record(tmp_path, dict(legacy, base=evaluate()))
+    cache.resolve_base(legacy, unexpected, tmp_path, tmp_path, "session")
+    assert legacy["base_strict"] == evaluate()

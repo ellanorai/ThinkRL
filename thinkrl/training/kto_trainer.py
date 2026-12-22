@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import Any, Union, cast
+from typing import Any, Union
 
 import torch
 import torch.nn as nn
@@ -9,7 +9,7 @@ from thinkrl.algorithms.kto import KTOAlgorithm, KTOConfig
 from thinkrl.data.datasets import RLHFDataset
 from thinkrl.data.loaders import RLHFDataLoader
 from thinkrl.integration.vllm_client import VLLMClient
-from thinkrl.models.actor import Actor
+from thinkrl.training.distributed import unwrap_model
 from thinkrl.training.rollout_masks import local_rollout, padded_attention
 from thinkrl.utils.logging import get_logger
 from thinkrl.utils.metrics import MetricsTracker
@@ -100,7 +100,10 @@ class KTOTrainer:
         # Create Algorithm
         if config is None:
             from thinkrl.algorithms.kto import create_kto
-            self.algorithm = create_kto(policy_model=model, reference_model=ref_model, optimizer=optimizer, **algo_kwargs)
+
+            self.algorithm = create_kto(
+                policy_model=model, reference_model=ref_model, optimizer=optimizer, **algo_kwargs
+            )
         else:
             self.algorithm = KTOAlgorithm(
                 policy_model=model, reference_model=ref_model, optimizer=optimizer, config=config, **algo_kwargs
@@ -147,6 +150,7 @@ class KTOTrainer:
             batch_size=batch_size,
             shuffle=True,
             drop_last=False,
+            padding_side="left",
         )
 
         step = 0
@@ -198,7 +202,7 @@ class KTOTrainer:
 
                 # Binarize rewards based on threshold
                 binarized_labels = (rewards > self.reward_threshold).float()
-                
+
                 # If we want batch-relative KTO, we could threshold on the batch mean
                 # binarized_labels = (rewards > rewards.mean()).float()
 
@@ -308,7 +312,7 @@ class KTOTrainer:
         else:
             with torch.no_grad():
                 self.algorithm.policy_model.eval()
-                outputs = cast(Actor, self.algorithm.policy_model).generate(
+                outputs = unwrap_model(self.algorithm.policy_model).generate(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
                     max_new_tokens=self.generation_config.max_new_tokens,

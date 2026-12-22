@@ -362,17 +362,15 @@ class DAPOAlgorithm(BaseRLHFAlgorithm):
 
         log_probs = self.get_log_probs(outputs, labels)
 
+        token_mask = self.completion_mask(labels, attention_mask)
         # Apply overlong punishment
         if cfg.use_overlong_punishment:
-            seq_lengths = attention_mask.sum(dim=-1)
+            seq_lengths = token_mask.sum(dim=-1)
             penalties = self.compute_overlong_penalty(seq_lengths)
             rewards = rewards + penalties.to(device)
 
         # Compute advantages and validity mask (for DDP-safe masking)
         advantages, valid_mask = self.compute_advantages(rewards)
-
-        # Token mask: only compute loss on target tokens
-        token_mask = labels != -100
 
         # Combine token mask with sample validity mask for DDP safety
         # valid_mask is [B], expand to [B, S] to match token_mask
@@ -395,18 +393,8 @@ class DAPOAlgorithm(BaseRLHFAlgorithm):
         # EntropyLoss computes softmax unconditionally regardless of coef, so this
         # also avoids a crash on Actor's default output, which has no full logits.
         if cfg.entropy_coeff != 0:
-            if isinstance(outputs, tuple) and not isinstance(outputs, dict):
-                # Actor's default forward returns only pre-computed log-probs (to
-                # avoid materializing [B, S, V] when nothing needs it); EntropyLoss
-                # needs the per-token distribution, not just the sampled token's
-                # log-prob, so ask for the full output explicitly.
-                _, full_output = self.policy_model(
-                    input_ids=input_ids, attention_mask=attention_mask, return_output=True
-                )
-                logits = full_output.logits
-            else:
-                logits = outputs["logits"] if isinstance(outputs, dict) else outputs
-            entropy_loss = self.entropy_loss_fn(logits, action_mask=combined_mask)
+            logits = self.entropy_logits(outputs, input_ids, attention_mask)
+            entropy_loss = self.entropy_loss_fn(logits[:, :-1], action_mask=combined_mask[:, 1:])
         else:
             entropy_loss = torch.zeros((), device=device)
         # DAPOLoss and EntropyLoss return means over valid tokens.

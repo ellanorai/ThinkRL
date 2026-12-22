@@ -26,6 +26,7 @@ from torch.optim import Optimizer
 from torch.utils.data import DataLoader, TensorDataset
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
+from thinkrl.algorithms.policy_update import step_policy
 from thinkrl.models.loss import EntropyLoss, PolicyLoss, ValueLoss
 from thinkrl.utils.logging import get_logger
 
@@ -213,9 +214,7 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
         # quantity plus a value estimate. The policy term is normalized per minibatch below.
         # The attention mask keeps the value head's output on padding slots, which is
         # untrained and arbitrary, out of the backward recursion.
-        advantages = self.compute_gae_advantages(
-            dense_rewards, old_values, normalize=False, action_mask=actions
-        )
+        advantages = self.compute_gae_advantages(dense_rewards, old_values, normalize=False, action_mask=actions)
         returns = advantages + old_values
 
         # 4. Prepare Dataset for Mini-batching
@@ -279,7 +278,9 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
         # 1. Forward Pass
         outputs = self.policy_model(input_ids=input_ids, attention_mask=attention_mask)
         new_log_probs = self.get_log_probs(outputs, labels)
-        new_values = self.align_values_to_log_probs(self.forward_value(input_ids, attention_mask, outputs), new_log_probs)
+        new_values = self.align_values_to_log_probs(
+            self.forward_value(input_ids, attention_mask, outputs), new_log_probs
+        )
 
         # 2. Policy Loss (Clipped Surrogate)
         # log_probs shape: [B, T]
@@ -330,7 +331,7 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
             "entropy_loss": entropy_loss,
             "clip_frac": policy_metrics["clip_fraction"],
             "approx_kl": policy_metrics["approx_kl"],
-            "mean_advantage": advantages.mean(),
+            "mean_advantage": advantages.masked_fill(~token_mask, 0).sum() / token_mask.sum().clamp_min(1),
             "mean_return": returns.mean(),
             "mean_value": new_values.mean(),
         }
@@ -352,15 +353,11 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
         # Clipping & Stepping
         # Policy
         if self.optimizer:
-            if self.config.clip_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(self.policy_model.parameters(), self.config.clip_grad_norm)
-            self.optimizer.step()
+            step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
 
         # Value (if separate)
         if self.value_optimizer and self.value_model:
-            if self.config.clip_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(self.value_model.parameters(), self.config.clip_grad_norm)
-            self.value_optimizer.step()
+            step_policy(self.value_model, self.value_optimizer, self.config.clip_grad_norm)
 
         return {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()}
 

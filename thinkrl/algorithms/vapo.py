@@ -25,6 +25,7 @@ from torch.optim import Optimizer
 from torch.utils.data import DataLoader, TensorDataset
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
+from thinkrl.algorithms.policy_update import step_policy
 from thinkrl.models.loss import EntropyLoss, ValueLoss, VAPOLoss
 from thinkrl.utils.logging import get_logger
 
@@ -254,9 +255,7 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
         # A) Critic Targets (Returns): Use lambda = 1.0
         # This reduces bias for the value function (Monte Carlo-like targets)
         lambdas_critic = torch.ones(batch_size, device=device) * self.config.lambda_value
-        adv_critic = self.compute_adaptive_gae(
-            dense_rewards, old_values, lambdas_critic, action_mask=actions
-        )
+        adv_critic = self.compute_adaptive_gae(dense_rewards, old_values, lambdas_critic, action_mask=actions)
         returns = adv_critic + old_values
 
         # B) Policy Advantages: Use Adaptive Lambda
@@ -271,9 +270,7 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
         lambdas_policy = 1.0 - (1.0 / (self.config.adaptive_gae_alpha * seq_lengths))
         lambdas_policy = lambdas_policy.clamp(min=0.0, max=1.0)
 
-        advantages = self.compute_adaptive_gae(
-            dense_rewards, old_values, lambdas_policy, action_mask=actions
-        )
+        advantages = self.compute_adaptive_gae(dense_rewards, old_values, lambdas_policy, action_mask=actions)
 
         # --- 3. Training Loop ---
         dataset = TensorDataset(
@@ -351,7 +348,9 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
         # 1. Forward Pass
         outputs = self.policy_model(input_ids=input_ids, attention_mask=attention_mask)
         new_log_probs = self.get_log_probs(outputs, labels)
-        new_values = self.align_values_to_log_probs(self.forward_value(input_ids, attention_mask, outputs), new_log_probs)
+        new_values = self.align_values_to_log_probs(
+            self.forward_value(input_ids, attention_mask, outputs), new_log_probs
+        )
 
         # 2. Token Masking
         token_mask = self.completion_mask(labels, attention_mask)
@@ -443,14 +442,10 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
         loss.backward()
 
         if self.optimizer:
-            if self.config.clip_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(self.policy_model.parameters(), self.config.clip_grad_norm)
-            self.optimizer.step()
+            step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
 
         if self.value_optimizer and self.value_model:
-            if self.config.clip_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(self.value_model.parameters(), self.config.clip_grad_norm)
-            self.value_optimizer.step()
+            step_policy(self.value_model, self.value_optimizer, self.config.clip_grad_norm)
 
         return {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()}
 

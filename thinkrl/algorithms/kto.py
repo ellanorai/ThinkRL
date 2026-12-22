@@ -30,6 +30,7 @@ import torch.nn as nn
 from torch.optim import Optimizer
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
+from thinkrl.algorithms.policy_update import step_policy
 from thinkrl.models.loss import KTOLoss
 from thinkrl.utils.logging import get_logger
 
@@ -155,7 +156,7 @@ class KTOAlgorithm(BaseRLHFAlgorithm):
             ref_log_probs = self.get_log_probs(ref_outputs, labels)
 
         # 3. Token Mask (completion tokens only)
-        token_mask = (labels != -100).float()
+        token_mask = self.completion_mask(labels, attention_mask)
 
         # 4. Sequence-level log probabilities
         seq_log_probs = (log_probs * token_mask).sum(dim=1)
@@ -170,8 +171,9 @@ class KTOAlgorithm(BaseRLHFAlgorithm):
 
         # 6. Optional Entropy Regularization
         if self.entropy_fn is not None:
-            entropy_loss = self.entropy_fn(outputs, action_mask=token_mask)
-            total_loss += entropy_loss
+            logits = self.entropy_logits(outputs, input_ids, attention_mask)
+            entropy_loss = self.entropy_fn(logits[:, :-1], action_mask=token_mask[:, 1:])
+            total_loss = total_loss + entropy_loss
             metrics["entropy_loss"] = entropy_loss.detach()
 
         return {
@@ -191,19 +193,14 @@ class KTOAlgorithm(BaseRLHFAlgorithm):
 
         loss.backward()
 
-        grad_norm = nn.utils.clip_grad_norm_(
-            self.policy_model.parameters(),
-            self.config.clip_grad_norm,
-        )
-
-        self.optimizer.step()
+        grad_norm = step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
 
         if self.use_vllm and self.vllm_client:
             self.sync_vllm_weights()
 
         # Return scalars
         metrics = {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()}
-        metrics["grad_norm"] = grad_norm.item()
+        metrics["grad_norm"] = grad_norm
 
         return metrics
 
@@ -238,11 +235,7 @@ def create_kto(
 ) -> KTOAlgorithm:
     """Factory function to create KTO algorithm."""
     return KTOAlgorithm(
-        policy_model=policy_model,
-        reference_model=reference_model,
-        optimizer=optimizer,
-        config=config,
-        **kwargs
+        policy_model=policy_model, reference_model=reference_model, optimizer=optimizer, config=config, **kwargs
     )
 
 

@@ -2,7 +2,8 @@
 
 ## Six-job RTX 4060 handoff
 
-Use branch `fix/trainer-audit-colab`. Read [the review request](GEMINI_REVIEW.md) before spending more GPU time.
+The launcher checks the local branch before it imports GPU dependencies. It never switches branches or pulls updates.
+Use a current checkout of `fix/trainer-audit-colab`. See [the CPU review](CPU_REVIEW.md).
 In the repository root, activate the prepared Python environment with CUDA PyTorch and the dependencies in
 `examples/colab/requirements.txt`. Use the 4060 as CUDA device 0. The first launch needs internet access
 unless the pinned Qwen model and GSM8K data are in the Hugging Face cache.
@@ -16,11 +17,12 @@ Keep the machine powered and the lid open. The launcher checks the GPU, versions
 Each method must pass a short controlled reward check before the full queue.
 The queue runs DAPO, GRPO, GSPO, RLOO, REINFORCE++ and KTO in separate processes with live progress.
 It uses the 128/250 split, group size 2, seed 42, a 256-token limit and legacy rewards.
-The default base is the saved 3050 result. Hardware can change outputs.
-Only the 4060 runs use the new GPU. Each launch creates a new directory.
+Each launch creates a separate directory. The first successful evaluation measures the base on the 4060.
+Later jobs reuse that score. The CSV shows the difference from the historical 3050 base separately.
+Old and new scores can differ because of sampling, grading, hardware and algorithm changes.
 
 Send the single `outputs/gsm8k-4060-*.zip` printed at the end. It contains comparison.csv, individual score files,
-the check results and logs. No model weights are saved. Failed checks skip only that method.
+decoded answers in JSONL files, the check results and logs. No model weights are saved. Failed checks skip only that method.
 If the common setup fails, the ZIP contains diagnostics. A partial run returns a nonzero exit code.
 Create an empty STOP file inside the new jobs directory to stop after the active job.
 
@@ -50,12 +52,13 @@ prompt hash, selected rows and a check for changes to the LoRA parameters.
 The same test rows support all methods. Training costs and access to worked solutions differ.
 Synthetic pairs are a basic integration check. They do not represent human preferences.
 Strict scoring checks the last line for `####` and the correct number. Legacy scoring allows
-a numeric fallback and adds a format bonus for online training except PRIME. Legacy Dr.GRPO
-also uses the earlier sampling settings and adapter dropout. Compare runs with the same scoring mode.
+a numeric fallback and adds a format bonus for online training except PRIME. Use `--format-bonus 0`
+to isolate the bonus while keeping the legacy parser. Compare runs with the same scoring and grader version.
 The notebook uses Qwen2.5-0.5B-Instruct. Use the same settings across the runs you compare.
 
 ### Base scores
 
+The following historical scores use grader version 1. Version 2 requires a new base evaluation.
 The RTX 3050 measured the following Qwen2.5-0.5B-Instruct scores with seed 42,
 a 256-token limit and an evaluation batch size of 4. See the [saved records](./baselines).
 
@@ -73,7 +76,7 @@ A single greedy generation pass supplies both strict and legacy scores. The defa
 `BASE_MODE = "auto"` first checks the runtime cache, then the repository baselines.
 A miss runs evaluation and saves both scores. The key includes the model and data revisions,
 test row order, prompt hash, scoring rule, token budget, evaluation batch size, precision,
-Transformers version and lm-eval version. Changes to the training algorithm do not invalidate it.
+grader version, EOS token, GPU, PyTorch, Transformers and lm-eval versions. Changes to the training algorithm do not invalidate it.
 The quick test questions form a subset of the full test. Test selection is independent of training size.
 
 Scores measured on different GPUs or PyTorch builds can differ. Check `base_source` in

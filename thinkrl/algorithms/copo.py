@@ -44,6 +44,7 @@ class COPOConfig:
     # COPO Exploration parameters
     # Alpha controls the strength of the exploration bonus (see Table 3 in paper)
     alpha: float = 0.1
+    max_importance_weight: float = 10.0
 
     # CFN Parameters (Table 4 in paper)
     cfn_learning_rate: float = 1e-4
@@ -229,6 +230,7 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         self.loss_fn = COPOLoss(
             beta=self.config.beta,
             alpha=self.config.alpha,
+            max_importance_weight=self.config.max_importance_weight,
             cfn_output_dim=self.config.cfn_output_dim,
             loss_type=self.config.loss_type,
         )
@@ -289,14 +291,9 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         assert tokenizer is not None
         assert reward_model is not None
 
-        # Match the EOS pooling position used during reward model training.
-        for prompt, res_list in zip(prompts, responses):
-            for res in res_list:
-                text = f"{prompt}{res}"
-                eos = getattr(tokenizer, "eos_token", None)
-                if eos and not text.endswith(eos):
-                    text += eos
-                flat_inputs.append(text)
+        # Keep the actual stop action. A truncated draw has no sampled EOS.
+        for prompt, group in zip(prompts, responses):
+            flat_inputs.extend(prompt + response for response in group)
 
         batch_size = self.config.batch_size
         device = next(reward_model.parameters()).device

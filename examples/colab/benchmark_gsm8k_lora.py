@@ -1,7 +1,7 @@
 """GSM8K LoRA benchmark for Google Colab T4 using lm-eval HFLM."""
 
 import argparse
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 import gc
 import hashlib
 from importlib.metadata import version
@@ -25,49 +25,48 @@ def norm_key(text):
     return " ".join(re.findall(r"\w+", unicodedata.normalize("NFKC", text).casefold()))
 
 
+# Scores use the numeric units printed in GSM8K, including percent points.
+GRADER_VERSION = 2
+NUMBER = r"(?:[+-]?\$?|\$[+-]?)(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)%?"
+END_NUMBER = r"(?![\w%$+-]|[,.]\d)"
+
+
 def parse_decimal(raw):
-    cleaned = raw.strip().replace(",", "").replace("$", "").rstrip(".")
-    cleaned = cleaned.replace("%", "").strip()
-    if not cleaned:
+    raw = raw.strip().removesuffix(".")
+    if not re.fullmatch(NUMBER, raw):
         return None
-    try:
-        return Decimal(cleaned)
-    except InvalidOperation:
-        return None
+    return Decimal(raw.replace(",", "").replace("$", "").removesuffix("%"))
 
 
 def extract_answer(text):
-    """Return (value_str_or_None, used_hash_format)."""
-    hash_matches = re.findall(r"####\s*([+-]?\$?[\d,]+(?:\.\d+)?)", text)
-    if hash_matches:
-        val = parse_decimal(hash_matches[-1])
-        return (str(val) if val is not None else None), True
-    boxed_matches = re.findall(r"\\boxed\{([^{}]+)\}", text)
-    if boxed_matches:
-        val = parse_decimal(boxed_matches[-1])
-        if val is not None:
-            return str(val), False
-    nums = re.findall(r"[+-]?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", text)
-    if nums:
-        val = parse_decimal(nums[-1])
-        if val is not None:
-            return str(val), False
-    return None, False
+    """Use the last explicit answer. Only unmarked answers use numeric fallback."""
+    if "####" in text:
+        match = re.match(rf"\s*({NUMBER}){END_NUMBER}", text.rsplit("####", 1)[1])
+        return (str(parse_decimal(match[1])), True) if match else (None, False)
+    boxed = re.findall(r"\\boxed\{([^{}]+)\}", text)
+    if boxed:
+        value = parse_decimal(boxed[-1])
+        return (str(value) if value is not None else None), False
+    nums = re.findall(rf"(?<![\w.,$+-]){NUMBER}{END_NUMBER}", text)
+    return (str(parse_decimal(nums[-1])) if nums else None), False
 
 
 def grade(response, target, strict=False):
     if strict:
         line = response.strip().split("\n")[-1].strip()
-        found = re.fullmatch(r"####\s*\$?([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\.?", line)
+        found = re.fullmatch(rf"####\s*({NUMBER})\.?", line)
         if not found:
             return 0, 0
-        return int(Decimal(found.group(1).replace(",", "")) == Decimal(target)), 1
+        return int(parse_decimal(found[1]) == Decimal(target)), 1
     pred, has_format = extract_answer(response)
-    try:
-        correct = pred is not None and Decimal(pred) == Decimal(target)
-    except InvalidOperation:
-        correct = False
-    return int(correct), int(has_format)
+    return int(pred is not None and Decimal(pred) == Decimal(target)), int(has_format)
+
+
+def update_groups(stats, scores, size):
+    for start in range(0, len(scores), size):
+        group = scores[start : start + size]
+        stats["groups"] += 1
+        stats["mixed_groups"] += int(min(group) != max(group))
 
 
 def gold_answer(row):
@@ -160,6 +159,7 @@ def main():
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--inspect-every", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--format-bonus", type=float, default=None, help="Override legacy format reward")
     parser.add_argument("--base-only", action="store_true", help="Evaluate without training")
     parser.add_argument("--base-mode", choices=["auto", "session", "fresh"], default="auto")
     parser.add_argument("--base-cache", type=Path, default=Path("outputs/base-cache"))
@@ -174,6 +174,11 @@ def main():
         parser.error("Use positive settings and group size >= 2")
     name = args.algorithm
     strict = args.scoring == "strict"
+    bonus = 0.0 if strict or name == "prime" else 0.1
+    if args.format_bonus is not None:
+        if strict or name == "prime" or not 0 <= args.format_bonus <= 1:
+            parser.error("--format-bonus requires legacy non-PRIME scoring and a value in [0, 1]")
+        bonus = args.format_bonus
 
     from huggingface_hub import hf_hub_download
     from lm_eval.api.instance import Instance
@@ -242,9 +247,16 @@ def main():
         print(f"Evaluating {label} on {len(requests)} questions", flush=True)
         answers = backend.generate_until(requests)
         elapsed = round(time.time() - t0, 1)
+        with (out / f"{label.lower()}_answers.jsonl").open("w", encoding="utf8") as stream:
+            for idx, answer, target in zip(rows["test"], answers, eval_targets, strict=True):
+                record = dict(
+                    row=idx, answer=answer, target=target, tokens=len(tok.encode(answer, add_special_tokens=False))
+                )
+                print(json.dumps(record, ensure_ascii=False), file=stream)
         if label == "BASE" and report["model_revision"]:
             other = "legacy" if strict else "strict"
             alternate = summarize(answers, eval_targets, rows["test"], other, elapsed, label)
+            report[f"base_{other}"] = alternate
             save_record(args.base_cache, dict(report, scoring=other, base=alternate))
         if label != "BASE" and not strict:
             # Score the same decoded answers again without another GPU pass.
@@ -261,10 +273,13 @@ def main():
         "thinkrl_revision": os.getenv("THINKRL_REVISION"),
         "gpu": torch.cuda.get_device_name(),
         "versions": {p: version(p) for p in ("lm_eval", "torch", "transformers", "peft", "datasets")},
+        "grader_version": GRADER_VERSION,
+        "eos_token": tok.eos_token,
         "protocol": f"lm_eval HFLM generate_until, greedy CoT, max_new_tokens={args.max_new_tokens}",
         "prompt_sha256": prompt_sha,
         "rows": rows,
         "hyperparams": {
+            "format_bonus": bonus,
             "train_size": len(rows["train"]),
             "eval_size": len(rows["test"]),
             "group_size": args.group_size,
@@ -281,6 +296,8 @@ def main():
         args.model, revision=args.model_revision, torch_dtype=torch.float16
     ).to(device)
     report["model_revision"] = base_model.config._commit_hash
+    # Resolve a moving ref once, then pin any separate critic or reward backbone.
+    args.model_revision = report["model_revision"] or args.model_revision
     report["eval_batch_size"] = args.eval_batch_size
     from base_scores import resolve_base, save_record
 
@@ -291,6 +308,7 @@ def main():
         Path(__file__).with_name("baselines"),
         args.base_mode,
     )
+    report[f"base_{args.scoring}"] = report["base"]
     (out / "base.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf8")
 
     if args.base_only:
@@ -327,24 +345,20 @@ def main():
             }
         )
 
-    stats = {"hits": 0, "formatted": 0, "samples": 0, "mixed_groups": 0, "groups": 0, "reward_sum": 0.0}
-
-    stats["format_only"] = 0
+    stats = dict(hits=0, formatted=0, samples=0, mixed_groups=0, groups=0, reward_sum=0.0, format_only=0)
 
     def reward_fn(prompts, completions, targets):
         scores = []
         for comp, tgt in zip(completions, targets, strict=True):
             c, f = grade(comp, tgt, strict)
-            r = float(c) + (0.0 if strict or name == "prime" else 0.1) * float(f)
+            r = float(c) + bonus * float(f)
             stats["hits"] += c
             stats["formatted"] += f
             stats["format_only"] += int(not c and r > 0)
             stats["samples"] += 1
             stats["reward_sum"] += r
             scores.append(r)
-        stats["groups"] += 1
-        if min(scores) != max(scores):
-            stats["mixed_groups"] += 1
+        update_groups(stats, scores, args.group_size)
         return torch.tensor(scores, dtype=torch.float32)
 
     lora_snapshot = {n: p.detach().float().cpu().clone() for n, p in model.named_parameters() if p.requires_grad}

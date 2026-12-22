@@ -10,6 +10,8 @@ Author: Archit Sood @ EllanorAI
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -495,29 +497,22 @@ class KTOLoss(nn.Module):
         """
         logratios = policy_logps - reference_logps
 
+        # KTO Eq. 8. Online samples estimate KL directly. Offline callers
+        # can supply the estimate from mismatched prompt/answer pairs.
         if kl_div is None:
-            # Note: Global baseline, not per-sample (standard KTO estimator)
             kl_div = logratios.mean()
-
-        # Separate desirable and undesirable
-        desirable_mask = labels == 1
-        undesirable_mask = labels == 0
-
-        # Compute losses
-        desirable_loss = torch.zeros(1, device=policy_logps.device)
-        undesirable_loss = torch.zeros(1, device=policy_logps.device)
-
-        if desirable_mask.any():
-            desirable_logratios = logratios[desirable_mask]
-            desirable_loss = -F.logsigmoid(self.beta * (desirable_logratios - kl_div))
-            desirable_loss = desirable_loss.mean() * self.desirable_weight
-
-        if undesirable_mask.any():
-            undesirable_logratios = logratios[undesirable_mask]
-            undesirable_loss = -F.logsigmoid(self.beta * (kl_div - undesirable_logratios))
-            undesirable_loss = undesirable_loss.mean() * self.undesirable_weight
-
-        loss = desirable_loss + undesirable_loss
+        kl_div = kl_div.detach().clamp_min(0)
+        desirable = labels == 1
+        margin = self.beta * (logratios - kl_div)
+        # Average over examples, preserving the frequency of each label.
+        losses = torch.where(
+            desirable,
+            self.desirable_weight * torch.sigmoid(-margin),
+            self.undesirable_weight * torch.sigmoid(margin),
+        )
+        loss = losses.mean()
+        desirable_loss = losses.masked_fill(~desirable, 0).sum() / desirable.sum().clamp_min(1)
+        undesirable_loss = losses.masked_fill(desirable, 0).sum() / (~desirable).sum().clamp_min(1)
 
         metrics = {
             "kto_loss": loss.detach(),
@@ -780,6 +775,7 @@ class COPOLoss(nn.Module):
         alpha: float = 0.1,
         cfn_output_dim: int = 20,
         loss_type: str = "sigmoid",
+        max_importance_weight: float = 10.0,
     ):
         """
         Initialize COPO loss.
@@ -789,10 +785,14 @@ class COPOLoss(nn.Module):
             alpha: Exploration bonus coefficient
             cfn_output_dim: Output dimension of CFN (for scaling bonus)
             loss_type: DPO loss type ('sigmoid', 'hinge', 'ipo')
+            max_importance_weight: Upper bound on the exploration importance ratio.
         """
         super().__init__()
         self.beta = beta
         self.alpha = alpha
+        if max_importance_weight < 1:
+            raise ValueError("max_importance_weight must be at least one")
+        self.max_importance_weight = max_importance_weight
         self.cfn_output_dim = cfn_output_dim
         self.loss_type = loss_type
 
@@ -829,16 +829,19 @@ class COPOLoss(nn.Module):
         elif self.loss_type == "hinge":
             dpo_loss = torch.relu(1 - logits).mean()
         else:  # ipo
-            dpo_loss = ((logits - 1 / (2 * self.beta)) ** 2).mean()
+            dpo_loss = ((chosen_logratios - rejected_logratios - 1 / (2 * self.beta)) ** 2).mean()
 
         # COPO Eqs. 16-19. Estimate the expectation on unranked samples.
         bonus = logits.new_zeros(batch_size)
         exploration_loss = logits.new_zeros(())
+        ratio = logits.new_zeros(())
         if sample_features is not None and sample_log_ratio is not None:
             cfn_model.eval()
             with torch.no_grad():
                 bonus = cfn_model(sample_features).norm(dim=1) / self.cfn_output_dim**0.5
-            exploration_loss = -self.alpha * (bonus * sample_log_ratio.exp()).mean()
+            # Truncate extreme importance weights before exponentiation.
+            ratio = sample_log_ratio.float().clamp(max=math.log(self.max_importance_weight)).exp()
+            exploration_loss = -self.alpha * (bonus * ratio).mean()
 
         total_loss = dpo_loss + exploration_loss
 
@@ -856,6 +859,7 @@ class COPOLoss(nn.Module):
             "rewards/rejected": rejected_rewards.mean().detach(),
             "rewards/accuracies": accuracy.detach(),
             "exploration/bonus": bonus.mean().detach(),
+            "exploration/mean_ratio": ratio.detach().mean(),
         }
 
         return total_loss, metrics

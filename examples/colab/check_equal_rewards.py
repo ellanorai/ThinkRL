@@ -20,7 +20,7 @@ MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
 
 
-def check(name, base, tokenizer):
+def check(name, base, tokenizer, group_size=4):
     set_seed(42)
     tok = copy.deepcopy(tokenizer)
     tok.padding_side = "left"
@@ -69,11 +69,19 @@ def check(name, base, tokenizer):
 
     optimizer.register_step_pre_hook(observe)
     config = SimpleNamespace(
-        algorithm=name, model=MODEL, seed=42, lr=2e-5, group_size=4, max_new_tokens=4, inspect_every=0
+        algorithm=name,
+        model=MODEL,
+        model_revision=REVISION,
+        seed=42,
+        lr=2e-5,
+        group_size=group_size,
+        max_new_tokens=4,
+        inspect_every=0,
     )
     generation = GenerationConfig(
         max_new_tokens=4,
-        num_return_sequences=4,
+        num_return_sequences=group_size,
+        repetition_penalty=1.0,
         do_sample=True,
         top_k=0,
         top_p=1.0,
@@ -103,19 +111,22 @@ def check(name, base, tokenizer):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--group-size", type=int, choices=(2, 4), default=4)
     parser.add_argument("--methods", nargs="+", choices=METHODS, default=METHODS)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     tok = AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
     base = AutoModelForCausalLM.from_pretrained(MODEL, revision=REVISION, torch_dtype=torch.float16)
-    report = dict(model=MODEL, revision=REVISION, gpu=torch.cuda.get_device_name(), results={})
+    report = dict(
+        model=MODEL, revision=REVISION, gpu=torch.cuda.get_device_name(), group_size=args.group_size, results={}
+    )
     for name in args.methods:
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         print("CHECK", name, flush=True)
         try:
-            result = check(name, base, tok)
+            result = check(name, base, tok, args.group_size)
         except Exception as error:
             import traceback
 

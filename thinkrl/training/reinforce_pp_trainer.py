@@ -298,7 +298,7 @@ class ReinforcePPTrainer:
                         loss_val = loss_val.item()
                     reward_val = rewards.mean().item()
 
-                    logger.info(f"Step {step}: Loss={loss_val:.4f}, " f"Reward={reward_val:.4f}")
+                    logger.info(f"Step {step}: Loss={loss_val:.4f}, Reward={reward_val:.4f}")
                     progress_bar.set_postfix({"loss": f"{loss_val:.3f}", "reward": f"{reward_val:.3f}"})
 
                 inspector.maybe_show(step, prompts_text, completions_text, rewards)
@@ -389,9 +389,7 @@ class ReinforcePPTrainer:
 
                 # The first completion log probability belongs at the first completion label.
                 if has_valid_logprobs:
-                    curr_log_probs = torch.tensor(
-                        log_probs_list[i], dtype=torch.float, device=self.device
-                    )
+                    curr_log_probs = torch.tensor(log_probs_list[i], dtype=torch.float, device=self.device)
                     full_log_probs = torch.zeros(len(curr_full), device=self.device)
                     num_prompt_tokens = len(curr_input_ids)
                     start_pos = num_prompt_tokens
@@ -441,13 +439,13 @@ class ReinforcePPTrainer:
                     num_return_sequences=self.generation_config.num_return_sequences,
                     pad_token_id=self.tokenizer.pad_token_id,
                     eos_token_id=self.tokenizer.eos_token_id,
-                    return_dict_in_generate=True,
-                    output_scores=True,
+                    return_dict_in_generate=False,
+                    output_scores=False,
                 )
 
                 # Set model back to train mode after generation
                 policy.train()
 
-                full_sequences = outputs.sequences
+                full_sequences = outputs if torch.is_tensor(outputs) else outputs.sequences
 
             return local_rollout(full_sequences, attention_mask, num_return_sequences, self.tokenizer.eos_token_id)

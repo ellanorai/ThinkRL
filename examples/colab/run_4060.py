@@ -7,6 +7,7 @@ from importlib.metadata import version
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import traceback
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -15,6 +16,7 @@ from live_progress import run_live
 import run_overnight as runner
 
 
+BRANCH = "fix/trainer-audit-colab"
 PRIOR = {"dapo": 102, "grpo": 95, "gspo": 93, "rloo": 92, "reinforce_pp": 86, "kto": 76}
 REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
 ROW_HASH = "2605fd31c6b2746570e3cc900a7fe8dab8111732b051218d58c54f4e9bd35d5d"
@@ -75,6 +77,8 @@ def compare(folder):
                 "old_correct",
                 "total",
                 "base_correct",
+                "base_change_vs_3050_pp",
+                "base_strict_correct",
                 "new_correct",
                 "change_vs_old_pp",
                 "change_vs_base_pp",
@@ -91,23 +95,27 @@ def compare(folder):
                 if (
                     result["model_revision"] != REVISION
                     or result["prompt_sha256"] != PROMPT_HASH
-                    or result["base"]["correct"] != 86
+                    or result["base"]["total"] != 250
+                    or result["base_source"]["gpu"] != result["gpu"]
                     or score["total"] != 250
                     or result["training_sampling"] != dict(temperature=1.0, top_k=0, top_p=1.0, repetition_penalty=1.0)
                     or not train["weights_changed"]
                 ):
                     raise ValueError("Unmatched settings, base score or unchanged weights")
                 hits = score["correct"]
+                base = result["base"]["correct"]
                 table.writerow(
                     [
                         name,
                         "ok",
                         previous,
                         250,
-                        86,
+                        base,
+                        round((base - 86) * 0.4, 1),
+                        result["base_strict"]["correct"],
                         hits,
                         round((hits - previous) * 0.4, 1),
-                        round((hits - 86) * 0.4, 1),
+                        round((hits - base) * 0.4, 1),
                         result["trained_strict"]["correct"],
                         score["avg_chars"],
                         train["format_only"],
@@ -126,7 +134,7 @@ def package(folder):
     archive = folder.with_suffix(".zip")
     with ZipFile(archive, "w", compression=ZIP_DEFLATED) as bundle:
         for path in sorted(folder.rglob("*")):
-            if path.is_file() and path.suffix in {".json", ".csv", ".txt", ".log"}:
+            if path.is_file() and path.suffix in {".json", ".jsonl", ".csv", ".txt", ".log"}:
                 bundle.write(path, path.relative_to(folder))
     with ZipFile(archive) as bundle:
         if bundle.testzip():
@@ -134,7 +142,14 @@ def package(folder):
     print(f"Send this file in the morning: {archive}", flush=True)
 
 
+def require_branch():
+    branch = subprocess.check_output(["git", "branch", "--show-current"], cwd=runner.ROOT, text=True).strip()
+    if branch != BRANCH:
+        raise SystemExit(f"Expected {BRANCH}, got {branch or 'detached HEAD'}. No jobs started.")
+
+
 def main():
+    require_branch()
     folder = runner.ROOT / "outputs" / datetime.now().strftime("gsm8k-4060-%Y%m%d-%H%M%S-%f")
     folder.mkdir(parents=True)
     env = runner.environment()
@@ -162,6 +177,8 @@ def main():
                     str(Path(__file__).with_name("check_equal_rewards.py")),
                     "--output",
                     str(checks),
+                    "--group-size",
+                    "2",
                     "--methods",
                     *PRIOR,
                 )
@@ -174,7 +191,9 @@ def main():
         print("Passed controlled checks", ready, flush=True)
         if ready:
             env["HF_HUB_OFFLINE"] = "1"
-            failed = bool(runner.run_queue(folder / "jobs", ready, env, options=OPTIONS))
+            options = [*OPTIONS, "--base-cache", str(folder / "base-cache")]
+            options[options.index("--base-mode") + 1] = "session"
+            failed = bool(runner.run_queue(folder / "jobs", ready, env, options=options))
     except Exception:
         failed = True
         traceback.print_exc()

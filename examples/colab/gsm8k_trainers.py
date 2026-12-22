@@ -85,7 +85,8 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
     ).items():
         if hasattr(config, field):
             setattr(config, field, value)
-    common = dict(model=model, tokenizer=tok, optimizer=optimizer, device=next(model.parameters()).device)
+    device = next(model.parameters()).device
+    common = dict(model=model, tokenizer=tok, optimizer=optimizer, device=device)
     if name == "star":
         generation.num_return_sequences = 1
         config.generation_batch_size = config.train_batch_size = 1
@@ -100,18 +101,20 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
 
     def backbone():
         # Only the scalar head is trained. Keep it in fp32 for AdamW.
-        return AutoModel.from_pretrained(args.model, torch_dtype=torch.float32).requires_grad_(False).to("cuda")
+        revision = getattr(args, "model_revision", "main")
+        encoder = AutoModel.from_pretrained(args.model, revision=revision, torch_dtype=torch.float32)
+        return encoder.requires_grad_(False).to(device)
 
     if name in PAIRED:
         pairs = preference_pairs(dataset, solutions, tok, args.seed)
         if name == "copo":
             tok.padding_side = "right"
-            reward = RewardModel(backbone()).to("cuda")
+            reward = RewardModel(backbone()).to(device)
             RMTrainer(
                 model=reward,
                 tokenizer=tok,
                 train_dataset=pairs,
-                device="cuda",
+                device=device,
                 args=RMConfig(per_device_train_batch_size=1),
             ).train()
             config.batch_size = 1
@@ -137,7 +140,7 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
         loop = dict(train_dataset=pairs, args=DPOTrainerConfig(per_device_train_batch_size=1))
         if name == "dpo":
             algorithm = ALGORITHMS[name](model, reference(), optimizer=optimizer, config=config)
-            trainer = DPOTrainer(algorithm=algorithm, tokenizer=tok, device="cuda", **loop)
+            trainer = DPOTrainer(algorithm=algorithm, tokenizer=tok, device=device, **loop)
         elif name == "ipo":
             trainer = IPOTrainer(**common, ref_model=reference(), config=config, **loop)
         else:
@@ -145,7 +148,7 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
         trainer.train()
         return
     if name in ("ppo", "vapo"):
-        critic = Critic(backbone()).to("cuda")
+        critic = Critic(backbone()).to(device)
         # Start with a neutral baseline for a fresh head on a frozen backbone.
         torch.nn.init.zeros_(critic.value_head.weight)
         common["value_model"] = critic

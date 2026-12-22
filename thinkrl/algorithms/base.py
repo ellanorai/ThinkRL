@@ -348,6 +348,13 @@ class BaseRLHFAlgorithm(ABC):
         padding = torch.zeros(token_log_probs.size(0), 1, device=token_log_probs.device, dtype=token_log_probs.dtype)
         return torch.cat([padding, token_log_probs], dim=1)
 
+    def entropy_logits(self, outputs, input_ids, attention_mask):
+        if isinstance(outputs, tuple):
+            if outputs[0].ndim == 3:
+                return outputs[0]
+            _, outputs = self.policy_model(input_ids=input_ids, attention_mask=attention_mask, return_output=True)
+        return outputs["logits"] if isinstance(outputs, dict) else getattr(outputs, "logits", outputs)
+
     @staticmethod
     def completion_mask(labels, attention_mask):
         mask = labels.ne(-100) & attention_mask.bool()
