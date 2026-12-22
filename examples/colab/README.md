@@ -1,5 +1,31 @@
 # Compare ThinkRL trainers on GSM8K
 
+## Six-job RTX 4060 handoff
+
+Use branch `fix/trainer-audit-colab`. Read [the review request](GEMINI_REVIEW.md) before spending more GPU time.
+In the repository root, activate the prepared Python environment with CUDA PyTorch and the dependencies in
+`examples/colab/requirements.txt`. Use the 4060 as CUDA device 0. The first launch needs internet access
+unless the pinned Qwen model and GSM8K data are in the Hugging Face cache.
+
+```sh
+python examples/colab/run_4060.py
+```
+
+Leave the terminal open. On Windows the launcher requests that the system stay awake.
+Keep the machine powered and the lid open. The launcher checks the GPU, versions, rows and prompt hash.
+Each method must pass a short controlled reward check before the full queue.
+The queue runs DAPO, GRPO, GSPO, RLOO, REINFORCE++ and KTO in separate processes with live progress.
+It uses the 128/250 split, group size 2, seed 42, a 256-token limit and legacy rewards.
+The default base is the saved 3050 result. Hardware can change outputs.
+Only the 4060 runs use the new GPU. Each launch creates a new directory.
+
+Send the single `outputs/gsm8k-4060-*.zip` printed at the end. It contains comparison.csv, individual score files,
+the check results and logs. No model weights are saved. Failed checks skip only that method.
+If the common setup fails, the ZIP contains diagnostics. A partial run returns a nonzero exit code.
+Create an empty STOP file inside the new jobs directory to stop after the active job.
+
+## Colab
+
 Open [the LoRA notebook](./ThinkRL_GSM8K_Algorithms.ipynb) in Colab. Select a GPU and run all cells.
 Change `ALGORITHM` and run the configuration cell and the following cells again.
 The default `QUICK_CHECK = True` uses 8 training and 8 test questions, groups of 2 where
@@ -40,7 +66,7 @@ a 256-token limit and an evaluation batch size of 4. See the [saved records](./b
 
 The notebook defaults to legacy scoring for the quick code check. In a local Dr.GRPO run
 the strict rule gave all 16 samples zero reward. Legacy mode produced four mixed groups
-and changed the adapter weights. It also changes sampling and dropout for Dr.GRPO.
+and changed the adapter weights. The current runner keeps sampling and dropout fixed across scoring rules.
 Use strict mode for final-line verification. Only 16 of the 250 base responses had the required format.
 
 A single greedy generation pass supplies both strict and legacy scores. The default

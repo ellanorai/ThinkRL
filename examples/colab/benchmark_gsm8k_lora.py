@@ -149,6 +149,7 @@ def main():
     parser.add_argument("--scoring", choices=["legacy", "strict"], default="strict")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--model", type=str, default="Qwen/Qwen2.5-0.5B-Instruct")
+    parser.add_argument("--model-revision", default="main")
     parser.add_argument("--train-size", type=int, default=512)
     parser.add_argument("--eval-size", type=int, default=250)
     parser.add_argument("--group-size", type=int, default=4)
@@ -206,7 +207,7 @@ def main():
         flush=True,
     )
 
-    tok = AutoTokenizer.from_pretrained(args.model)
+    tok = AutoTokenizer.from_pretrained(args.model, revision=args.model_revision)
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
     tok.padding_side = "left"
@@ -245,6 +246,9 @@ def main():
             other = "legacy" if strict else "strict"
             alternate = summarize(answers, eval_targets, rows["test"], other, elapsed, label)
             save_record(args.base_cache, dict(report, scoring=other, base=alternate))
+        if label != "BASE" and not strict:
+            # Score the same decoded answers again without another GPU pass.
+            report["trained_strict"] = summarize(answers, eval_targets, rows["test"], "strict", elapsed, label)
         return summarize(answers, eval_targets, rows["test"], args.scoring, elapsed, label)
 
     report = {
@@ -273,7 +277,9 @@ def main():
     }
 
     print(f"Loading {args.model} in float16...", flush=True)
-    base_model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype=torch.float16).to(device)
+    base_model = AutoModelForCausalLM.from_pretrained(
+        args.model, revision=args.model_revision, torch_dtype=torch.float16
+    ).to(device)
     report["model_revision"] = base_model.config._commit_hash
     report["eval_batch_size"] = args.eval_batch_size
     from base_scores import resolve_base, save_record
@@ -323,6 +329,8 @@ def main():
 
     stats = {"hits": 0, "formatted": 0, "samples": 0, "mixed_groups": 0, "groups": 0, "reward_sum": 0.0}
 
+    stats["format_only"] = 0
+
     def reward_fn(prompts, completions, targets):
         scores = []
         for comp, tgt in zip(completions, targets, strict=True):
@@ -330,6 +338,7 @@ def main():
             r = float(c) + (0.0 if strict or name == "prime" else 0.1) * float(f)
             stats["hits"] += c
             stats["formatted"] += f
+            stats["format_only"] += int(not c and r > 0)
             stats["samples"] += 1
             stats["reward_sum"] += r
             scores.append(r)

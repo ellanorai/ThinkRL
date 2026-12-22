@@ -89,7 +89,7 @@ def environment():
     return env
 
 
-def run_queue(folder, methods, env):
+def run_queue(folder, methods, env, *, options=OPTIONS):
     folder.mkdir(parents=True, exist_ok=False)
     (folder / "logs").mkdir()
     (folder / "run.json").write_text(
@@ -98,7 +98,7 @@ def run_queue(folder, methods, env):
                 pid=os.getpid(),
                 started=datetime.now().isoformat(),
                 methods=methods,
-                options=OPTIONS,
+                options=options,
                 revision=env.get("THINKRL_REVISION"),
             ),
             indent=2,
@@ -135,7 +135,7 @@ def run_queue(folder, methods, env):
             tag = f"[{index + 1}/{len(methods)}] {name}"
             show(f"{tag} starting | {eta(methods[index:])}")
             row = dict(algorithm=name, status="failed")
-            command = [sys.executable, "-u", str(SCRIPT), "--algorithm", name, "--output", str(output), *OPTIONS]
+            command = [sys.executable, "-u", str(SCRIPT), "--algorithm", name, "--output", str(output), *options]
             with (folder / "logs" / f"{name}.log").open("w", encoding="utf8", buffering=1) as detail:
 
                 def emit(line, tag=tag):

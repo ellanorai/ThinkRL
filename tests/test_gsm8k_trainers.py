@@ -11,7 +11,6 @@ from transformers import GenerationConfig, LlamaConfig, LlamaForCausalLM, PreTra
 from peft import LoraConfig, get_peft_model
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Colab uses CUDA")
 @pytest.mark.parametrize(
     "name", "grpo dr_grpo star ppo vapo dapo gspo papo prime kto reinforce_pp reinforce rloo ipo orpo dpo copo".split()
 )
@@ -19,6 +18,8 @@ def test_lora(name, tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples/colab"))
     from gsm8k_trainers import fit
 
+    if not torch.cuda.is_available() and name not in {"grpo", "dapo", "gspo", "rloo", "kto", "reinforce_pp"}:
+        pytest.skip("This trainer uses the CUDA setup")
     torch.manual_seed(42)
     cfg = LlamaConfig(
         vocab_size=32,
@@ -45,7 +46,8 @@ def test_lora(name, tmp_path, monkeypatch):
 
     monkeypatch.setattr(base, "_prepare_generation_config", record_generation)
     net = get_peft_model(
-        base.half().cuda(), LoraConfig(r=4, lora_alpha=8, task_type="CAUSAL_LM", target_modules=["q_proj", "v_proj"])
+        base.half().cuda() if torch.cuda.is_available() else base,
+        LoraConfig(r=4, lora_alpha=8, task_type="CAUSAL_LM", target_modules=["q_proj", "v_proj"]),
     )
     backend = Tokenizer(models.WordLevel({str(i): i for i in range(32)}, unk_token="2"))
     backend.pre_tokenizer = pre_tokenizers.Whitespace()

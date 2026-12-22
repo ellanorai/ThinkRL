@@ -85,7 +85,7 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
     ).items():
         if hasattr(config, field):
             setattr(config, field, value)
-    common = dict(model=model, tokenizer=tok, optimizer=optimizer, device="cuda")
+    common = dict(model=model, tokenizer=tok, optimizer=optimizer, device=next(model.parameters()).device)
     if name == "star":
         generation.num_return_sequences = 1
         config.generation_batch_size = config.train_batch_size = 1
