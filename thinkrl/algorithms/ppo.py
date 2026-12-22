@@ -148,7 +148,7 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
             v_out = self.value_model(input_ids=input_ids, attention_mask=attention_mask)
             if isinstance(v_out, dict):
                 return v_out["values"] if "values" in v_out else v_out["logits"].squeeze(-1)
-            return v_out.squeeze(-1)
+            return v_out.squeeze(-1) if v_out.ndim == 3 else v_out
         else:
             # Unified Actor-Critic
             if outputs is None:
@@ -205,22 +205,8 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
             # We align with log_probs shape [B, T]
             old_values = self.align_values_to_log_probs(old_values, old_log_probs)
 
-        # 3. Compute Advantages (GAE)
-        # If rewards are sequence-level [B], we assume they apply to the last token or are distributed
-        # Ideally, we construct a dense reward tensor [B, T] including KL penalties here.
-        # For this infra implementation, we assume `rewards` is already dense or properly shaped [B, T]
-        # or user wants sparse rewards.
-
-        # Simplified assumption for infra: rewards is [B] (score) and we assign to last token
-        # Or rewards is [B, T] (dense).
-        dense_rewards = torch.zeros_like(old_values)
-        if rewards.dim() == 1:
-            # Assign sparse reward to last token of each sequence
-            # (Finding last non-pad token)
-            last_indices = attention_mask.sum(dim=1) - 1
-            dense_rewards[torch.arange(rewards.size(0)), last_indices] = rewards
-        else:
-            dense_rewards = rewards
+        actions = self.completion_mask(labels, attention_mask)
+        dense_rewards = self.action_rewards(rewards, actions)
 
         # GAE. Advantages are left un-normalized here so that `returns` is the actual
         # discounted return; whitening first would make the critic's target a unitless
@@ -228,7 +214,7 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
         # The attention mask keeps the value head's output on padding slots, which is
         # untrained and arbitrary, out of the backward recursion.
         advantages = self.compute_gae_advantages(
-            dense_rewards, old_values, normalize=False, action_mask=attention_mask
+            dense_rewards, old_values, normalize=False, action_mask=actions
         )
         returns = advantages + old_values
 
@@ -256,7 +242,7 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
 
                 # Normalize advantages (Minibatch level)
                 if self.config.normalize_advantages:
-                    mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
+                    mb_advantages = self.normalize_actions(mb_advantages, self.completion_mask(mb_labels, mb_mask))
 
                 training_batch = {
                     "input_ids": mb_input_ids,
@@ -298,7 +284,7 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
         # 2. Policy Loss (Clipped Surrogate)
         # log_probs shape: [B, T]
         # Mask out padding/ignored tokens
-        token_mask = labels != -100
+        token_mask = self.completion_mask(labels, attention_mask)
 
         policy_loss, policy_metrics = self.policy_loss_fn(
             log_probs=new_log_probs,
@@ -330,7 +316,7 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
                 logits = full_output.logits
             else:
                 logits = outputs["logits"] if isinstance(outputs, dict) else outputs
-            entropy_loss = self.entropy_loss_fn(logits, action_mask=token_mask)
+            entropy_loss = self.entropy_loss_fn(logits[:, :-1], action_mask=token_mask[:, 1:])
         else:
             entropy_loss = torch.zeros((), device=input_ids.device)
 

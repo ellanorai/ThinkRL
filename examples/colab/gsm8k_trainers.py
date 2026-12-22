@@ -116,7 +116,7 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
             ).train()
             config.batch_size = 1
             config.cfn_batch_size = args.group_size
-            COPOTrainer(
+            trainer = COPOTrainer(
                 model=model,
                 reference_model=reference(),
                 reward_model=reward,
@@ -125,7 +125,14 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
                 config=config,
                 optimizer=optimizer,
                 args=COPOTrainerConfig(num_iterations=n, prompts_per_iteration=1),
-            ).train()
+            )
+            for row, pair in zip(dataset, pairs, strict=True):
+                start = pair["prompt_length"]
+                trainer.algorithm.original_pairs[row["prompt_text"]] = (
+                    tok.decode(pair["chosen_input_ids"][start:]),
+                    tok.decode(pair["rejected_input_ids"][start:]),
+                )
+            trainer.train()
             return
         loop = dict(train_dataset=pairs, args=DPOTrainerConfig(per_device_train_batch_size=1))
         if name == "dpo":
@@ -138,7 +145,10 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
         trainer.train()
         return
     if name in ("ppo", "vapo"):
-        common["value_model"] = Critic(backbone()).to("cuda")
+        critic = Critic(backbone()).to("cuda")
+        # Start with a neutral baseline for a fresh head on a frozen backbone.
+        torch.nn.init.zeros_(critic.value_head.weight)
+        common["value_model"] = critic
     if name == "rloo":
         config.num_samples = args.group_size
     if name == "dr_grpo":

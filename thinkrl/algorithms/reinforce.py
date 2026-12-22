@@ -140,6 +140,8 @@ class REINFORCEAlgorithm(BaseRLHFAlgorithm):
         running_return = torch.zeros(batch_size, device=rewards.device)
         for t in reversed(range(seq_len)):
             running_return = rewards[:, t] + self.config.gamma * running_return
+            if attention_mask is not None:
+                running_return = running_return.masked_fill(~attention_mask[:, t].bool(), 0)
             returns[:, t] = running_return
 
         return returns
@@ -208,21 +210,20 @@ class REINFORCEAlgorithm(BaseRLHFAlgorithm):
         outputs = self.policy_model(input_ids=input_ids, attention_mask=attention_mask)
         log_probs = self.get_log_probs(outputs, labels)
 
-        # Compute returns
-        returns = self.compute_returns(rewards, attention_mask)
-
-        # A moving baseline must be independent of the current action (Williams, 1992).
-        if self.config.baseline_type == "moving_average":
-            baseline = returns.new_tensor(self._baseline_mean)
-            self.compute_baseline(returns)
-        else:
-            baseline = self.compute_baseline(returns)
-
+        token_mask = self.completion_mask(labels, attention_mask)
+        returns = self.compute_returns(rewards, token_mask)
+        valid = token_mask if returns.ndim == 2 else token_mask.any(dim=1)
+        samples = returns[valid]
+        baseline = returns.new_zeros(())
+        if samples.numel():
+            if self.config.baseline_type == "moving_average":
+                baseline = returns.new_tensor(self._baseline_mean)
+                self.compute_baseline(samples)
+            else:
+                baseline = self.compute_baseline(samples)
         advantages = (returns - baseline).detach()
-        if self.config.normalize_returns and advantages.numel() > 1:
-            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
-        token_mask = (labels != -100) & attention_mask.bool()
-        token_mask[:, 0] = False
+        if self.config.normalize_returns:
+            advantages = self.normalize_actions(advantages, valid)
         if advantages.dim() == 1:
             advantages = advantages.unsqueeze(1).expand_as(log_probs)
         # Sum over actions in an episode. Average over independent episodes.

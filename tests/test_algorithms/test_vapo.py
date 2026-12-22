@@ -221,7 +221,7 @@ def test_asymmetric_clipping(unified_model, vapo_config):
     algo = VAPOAlgorithm(policy_model=unified_model, config=vapo_config)
 
     batch_size = 1
-    seq_len = 1
+    seq_len = 2  # One prompt token and one action
 
     # Mock data to force clipping check
     # We want ratio > 1.1 (should NOT clip if < 1.5)
@@ -242,7 +242,7 @@ def test_asymmetric_clipping(unified_model, vapo_config):
     # Standard PPO (sym 0.1) would clip at 1.1.
     # VAPO (high 0.5) should NOT clip at 1.4.
 
-    with patch.object(algo, "get_log_probs", return_value=torch.tensor([[0.336]])):
+    with patch.object(algo, "get_log_probs", return_value=torch.tensor([[0.0, 0.336]])):
         # log(1.4) approx 0.336. old_log_probs=0. Ratio approx 1.4.
         with patch.object(algo, "forward_value", return_value=torch.zeros(batch_size, seq_len)):
             loss_dict = algo.compute_loss(batch)
@@ -252,7 +252,7 @@ def test_asymmetric_clipping(unified_model, vapo_config):
 
             # Since 1.4 < 1.0 + 0.5, VAPO does NOT clip.
             # Loss should be roughly -1.4
-            assert loss_dict["policy_loss"].item() < -1.2
+            assert abs(loss_dict["policy_loss"].item() + 1.4) < 0.001
 
 
 def test_lm_loss_activation(unified_model, vapo_config):

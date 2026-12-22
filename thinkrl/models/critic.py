@@ -243,7 +243,7 @@ class Critic(nn.Module):
         if action_mask is not None:
             # Adjust mask to match value dimensions
             if action_mask.shape[1] == input_ids.shape[1]:
-                action_mask = action_mask[:, :-1]
+                action_mask = action_mask[:, 1:]
             values = values * action_mask
 
         if return_output:

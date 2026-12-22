@@ -800,9 +800,10 @@ class COPOLoss(nn.Module):
         self,
         policy_log_probs: torch.Tensor,
         ref_log_probs: torch.Tensor,
-        chosen_hidden_states: torch.Tensor,
+        sample_features: torch.Tensor | None,
         cfn_model: nn.Module,
         batch_size: int,
+        sample_log_ratio: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """
         Compute COPO loss.
@@ -810,7 +811,8 @@ class COPOLoss(nn.Module):
         Args:
             policy_log_probs: Policy log probs [2*batch] (concatenated chosen+rejected)
             ref_log_probs: Reference log probs [2*batch]
-            chosen_hidden_states: Hidden states for chosen responses [batch, dim]
+            sample_features: Fixed features of the unranked draw [batch, dim]
+            sample_log_ratio: Log policy/reference ratio on that draw
             cfn_model: Coin Flipping Network model (for bonus calculation)
             batch_size: Batch size (half of log_probs length)
 
@@ -829,22 +831,14 @@ class COPOLoss(nn.Module):
         else:  # ipo
             dpo_loss = ((logits - 1 / (2 * self.beta)) ** 2).mean()
 
-        # 2. Exploration Bonus (Only for CHOSEN responses)
-        # CFN Forward (Evaluation Mode)
-        cfn_model.eval()
-        with torch.no_grad():
-            cfn_out = cfn_model(chosen_hidden_states)
-            # Bonus = ||f(s)|| / sqrt(d)
-            norm = torch.norm(cfn_out, p=2, dim=1)
-            # Import math strictly inside method if needed, but it's usually top-level
-            # Assuming math is imported or we can use N**0.5
-            bonus = norm / (self.cfn_output_dim**0.5)
-
-        # Exploration Loss term (maximize bonus => minimize negative bonus)
-        # We weigh it by the policy probability of the chosen response to encourage
-        # high probability on unvisited (high bonus) states.
-        # Note: This couples count bonus x log-prob, creating exploration bias. Intentional.
-        exploration_loss = -(self.alpha * bonus * policy_log_probs[:batch_size]).mean()
+        # COPO Eqs. 16-19. Estimate the expectation on unranked samples.
+        bonus = logits.new_zeros(batch_size)
+        exploration_loss = logits.new_zeros(())
+        if sample_features is not None and sample_log_ratio is not None:
+            cfn_model.eval()
+            with torch.no_grad():
+                bonus = cfn_model(sample_features).norm(dim=1) / self.cfn_output_dim**0.5
+            exploration_loss = -self.alpha * (bonus * sample_log_ratio.exp()).mean()
 
         total_loss = dpo_loss + exploration_loss
 

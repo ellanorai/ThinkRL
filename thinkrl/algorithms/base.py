@@ -348,22 +348,40 @@ class BaseRLHFAlgorithm(ABC):
         padding = torch.zeros(token_log_probs.size(0), 1, device=token_log_probs.device, dtype=token_log_probs.dtype)
         return torch.cat([padding, token_log_probs], dim=1)
 
+    @staticmethod
+    def completion_mask(labels, attention_mask):
+        mask = labels.ne(-100) & attention_mask.bool()
+        mask[:, 0] = False
+        return mask
+
+    @staticmethod
+    def action_rewards(rewards, mask):
+        """Put each terminal score on the last action, including with left padding."""
+        if rewards.ndim == 1:
+            positions = torch.arange(mask.size(1), device=mask.device)
+            last = (positions * mask).amax(1, keepdim=True)
+            rewards = rewards.new_zeros(mask.shape).scatter_(1, last, rewards[:, None])
+        return rewards.masked_fill(~mask, 0)
+
+    @staticmethod
+    def normalize_actions(values, mask):
+        valid = values[mask].float()
+        if valid.numel() > 1:
+            values = (values.float() - valid.mean()) / valid.std(unbiased=False).clamp_min(1e-8)
+        return values.masked_fill(~mask, 0)
+
     def align_values_to_log_probs(self, values: torch.Tensor, log_probs: torch.Tensor) -> torch.Tensor:
         """
         Pad or trim a value tensor to the sequence length `get_log_probs` returns.
 
         `Critic.forward` drops the last token (`hidden_states[:, :-1, :]`, no action
         follows the final token so no value is defined for it), returning `[B, T-1]`
-        while `get_log_probs` always returns `[B, T]`. A value tensor narrower than
-        `log_probs` is that convention, not an error, so it is zero-padded at the end
-        to match, consistent with "no value past the sequence" rather than truncated,
-        which previously left the mismatch in place and crashed downstream on the
-        now-stale `attention_mask` width (#208). A wider tensor (e.g. a unified model
-        that returns one value per token already) is still trimmed.
+        while log probabilities have a leading zero. Value t-1 predicts action t.
+        Full-width inputs are already action-aligned.
         """
         target_len = log_probs.shape[-1]
         if values.shape[-1] < target_len:
-            return torch.nn.functional.pad(values, (0, target_len - values.shape[-1]))
+            return torch.nn.functional.pad(values, (target_len - values.shape[-1], 0))
         return values[:, :target_len]
 
     def generate_rollouts(
@@ -457,7 +475,9 @@ class BaseRLHFAlgorithm(ABC):
                 "Either enable vLLM (use_vllm=True) or provide a 'tokenizer' argument."
             )
 
-        device = next(self.policy_model.parameters()).device
+        keep_eos = generation_kwargs.pop("keep_eos", False)
+        generator = generation_kwargs.pop("generation_model", self.policy_model)
+        device = next(generator.parameters()).device
 
         # Tokenize prompts
         inputs = self.tokenizer(prompts, return_tensors="pt", padding=True, truncation=True).to(device)
@@ -467,7 +487,7 @@ class BaseRLHFAlgorithm(ABC):
             del generation_kwargs["n"]
 
         # Cast to Any to satisfy Pylance that this model has a 'generate' method
-        policy_model = cast(Any, self.policy_model)
+        policy_model = cast(Any, generator)
 
         with torch.no_grad():
             outputs = policy_model.generate(
@@ -487,6 +507,14 @@ class BaseRLHFAlgorithm(ABC):
         input_length = inputs["input_ids"].shape[1]
         generated_tokens = outputs[:, input_length:]
 
+        if keep_eos and self.tokenizer.eos_token_id is not None:
+            # Keep the sampled stop action, excluding any padding after it.
+            eos = self.tokenizer.eos_token_id
+            rows = generated_tokens.tolist()
+            return self.tokenizer.batch_decode(
+                [row[: row.index(eos) + 1] if eos in row else row for row in rows],
+                skip_special_tokens=False,
+            )
         texts = self.tokenizer.batch_decode(generated_tokens, skip_special_tokens=True)
 
         return texts

@@ -107,22 +107,25 @@ class ReplayBuffer:
     As we sample the same state more times, the CFN target average converges to 0.
     """
 
-    def __init__(self, capacity: int):
+    def __init__(self, capacity: int, output_dim: int = 20):
+        self.output_dim = output_dim
         self.buffer = deque(maxlen=capacity)
 
     def push(self, features: torch.Tensor):
         """Add batch of features to buffer."""
         # Store on CPU to save VRAM
         for i in range(features.size(0)):
-            self.buffer.append(features[i].detach().cpu())
+            target = torch.randint(2, (self.output_dim,)).float().mul_(2).sub_(1)
+            self.buffer.append((features[i].detach().float().cpu(), target))
 
-    def sample(self, batch_size: int) -> torch.Tensor:
+    def sample(self, batch_size: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Sample a batch of features."""
         if len(self.buffer) < batch_size:
             items = list(self.buffer)
         else:
             items = random.sample(self.buffer, batch_size)
-        return torch.stack(items)
+        features, targets = zip(*items)
+        return torch.stack(features), torch.stack(targets)
 
     def __len__(self):
         return len(self.buffer)
@@ -214,7 +217,13 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         self.cfn_optimizer = torch.optim.AdamW(self.cfn.parameters(), lr=self.config.cfn_learning_rate)
 
         # CFN Replay Buffer
-        self.cfn_buffer = ReplayBuffer(capacity=self.config.cfn_buffer_size)
+        self.cfn_buffer = ReplayBuffer(self.config.cfn_buffer_size, self.config.cfn_output_dim)
+        self.original_pairs: dict[str, tuple[str, str]] = {}
+        # Reuse a frozen matching reward backbone to avoid another model on the GPU.
+        encoder = getattr(self.reward_model, "model", None)
+        if getattr(getattr(encoder, "config", None), "hidden_size", None) != config.hidden_size:
+            encoder = copy.deepcopy(self.ref_model)
+        self.feature_encoder = encoder.eval().requires_grad_(False)
 
         # Initialize Loss Function
         self.loss_fn = COPOLoss(
@@ -242,9 +251,20 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
                 max_new_tokens=self.config.max_new_tokens,
                 temperature=self.config.generation_temperature,
                 top_p=self.config.generation_top_p,
+                top_k=-1 if self.use_vllm else 0,
+                repetition_penalty=1.0,
                 num_return_sequences=n_samples,
                 do_sample=True,  # Critical for exploration
                 return_logprobs=False,
+                **(
+                    {}
+                    if self.use_vllm
+                    else {
+                        "generation_model": self.ref_model,
+                        "keep_eos": True,
+                        "eos_token_id": self.tokenizer.eos_token_id,
+                    }
+                ),
             )
         finally:
             self.tokenizer.padding_side = side
@@ -269,11 +289,13 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         assert tokenizer is not None
         assert reward_model is not None
 
-        # Pre-format inputs for RM
+        # Match the EOS pooling position used during reward model training.
         for prompt, res_list in zip(prompts, responses):
             for res in res_list:
-                # Basic concatenation, update if chat template logic needed
                 text = f"{prompt}{res}"
+                eos = getattr(tokenizer, "eos_token", None)
+                if eos and not text.endswith(eos):
+                    text += eos
                 flat_inputs.append(text)
 
         batch_size = self.config.batch_size
@@ -324,9 +346,10 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
 
         # Regroup scores
         grouped_scores = []
-        n_samples = self.config.num_generations_per_prompt
-        for i in range(0, len(all_scores), n_samples):
-            grouped_scores.append(all_scores[i : i + n_samples])
+        offset = 0
+        for group in responses:
+            grouped_scores.append(all_scores[offset : offset + len(group)])
+            offset += len(group)
 
         return grouped_scores
 
@@ -345,7 +368,8 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
 
         for prompt, res_list, score_list in zip(prompts, responses, rewards):
             # 1. Collect all visited states for CFN
-            for res in res_list:
+            generated = res_list[: self.config.num_generations_per_prompt]
+            for res in generated:
                 all_visited_texts.append(f"{prompt}{res}")
 
             if len(res_list) < 2:
@@ -363,6 +387,8 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
                         "prompt": prompt,
                         "chosen": f"{prompt}{best_res}",
                         "rejected": f"{prompt}{worst_res}",
+                        # One unranked reference draw per prompt (COPO Eq. 16).
+                        "sample": f"{prompt}{generated[0]}",
                         "margin": best_score - worst_score,
                     }
                 )
@@ -372,28 +398,28 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
     def extract_features(self, batch_texts: list[str]) -> torch.Tensor:
         """
         Extract features (phi(x,y)) for CFN.
-        Uses the last hidden state of the policy model (EOS token).
+        Use a fixed encoder across all visits and reference updates.
         """
         assert self.tokenizer is not None
 
         device = next(self.policy_model.parameters()).device
         inputs = self.tokenizer(batch_texts, return_tensors="pt", padding=True, truncation=True).to(device)
 
-        policy_model = self.policy_model
-        assert isinstance(policy_model, nn.Module)
-        with torch.no_grad():
-            outputs = policy_model(**inputs, output_hidden_states=True, return_dict=True)
+        return self._features(inputs.input_ids, inputs.attention_mask)
 
-        # Last hidden layer: [B, Seq, Dim]
+    @torch.no_grad()
+    def _features(self, input_ids, attention_mask):
+        outputs = self.feature_encoder(
+            input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True, return_dict=True
+        )
         last_hidden = outputs.hidden_states[-1]
-
         # Pool EOS token
-        seq_lengths = inputs.attention_mask.size(1) - 1 - inputs.attention_mask.long().flip(1).argmax(1)
+        seq_lengths = attention_mask.size(1) - 1 - attention_mask.long().flip(1).argmax(1)
         seq_lengths = torch.clamp(seq_lengths, min=0, max=last_hidden.size(1) - 1)
 
         features = last_hidden[torch.arange(last_hidden.size(0)), seq_lengths]
 
-        return features.detach()  # Detach to stop gradients flowing to Policy
+        return features.float()
 
     def train_cfn(self, all_texts: list[str]):
         """
@@ -430,11 +456,8 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         total_loss = 0.0
         for _ in range(n_updates):
             # Sample from buffer
-            batch_feats = self.cfn_buffer.sample(self.config.cfn_batch_size).to(device)
-
-            # Generate FRESH random targets: {-1, 1}^d
-            targets = torch.randint(0, 2, (batch_feats.size(0), self.config.cfn_output_dim), device=device).float()
-            targets = targets * 2 - 1  # Map [0, 1] -> [-1, 1]
+            batch_feats, targets = self.cfn_buffer.sample(self.config.cfn_batch_size)
+            batch_feats, targets = batch_feats.to(device), targets.to(device)
 
             self.cfn_optimizer.zero_grad()
             preds = self.cfn(batch_feats)
@@ -455,15 +478,16 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
 
         device = next(self.policy_model.parameters()).device
 
-        enc = self.tokenizer(chosen_texts + rejected_texts, return_tensors="pt", padding=True, truncation=True).to(
-            device
-        )
+        samples = [x.get("sample", x["chosen"]) for x in batch_data]
+        enc = self.tokenizer(
+            chosen_texts + rejected_texts + samples, return_tensors="pt", padding=True, truncation=True
+        ).to(device)
         ids, mask = enc["input_ids"], enc["attention_mask"]
         labels = ids.masked_fill(mask == 0, -100)
         prompts = [row.get("prompt", "") for row in batch_data]
         if any(prompts):
             prompt_ids = self.tokenizer(prompts, add_special_tokens=False)["input_ids"]
-            lengths = torch.tensor([len(tokens) for tokens in prompt_ids], device=device).repeat(2)
+            lengths = torch.tensor([len(tokens) for tokens in prompt_ids], device=device).repeat(3)
             if self.tokenizer.bos_token_id is not None:
                 first = ids.gather(1, mask.long().argmax(1, keepdim=True)).squeeze(1)
                 lengths += (first == self.tokenizer.bos_token_id).long()
@@ -471,76 +495,41 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
 
         result = {}
         for key, tensor in (("input_ids", ids), ("attention_mask", mask), ("labels", labels)):
-            result[f"chosen_{key}"], result[f"rejected_{key}"] = tensor.chunk(2)
+            result[f"chosen_{key}"], result[f"rejected_{key}"], result[f"sample_{key}"] = tensor.chunk(3)
         return result
 
     def compute_loss(self, batch: dict[str, Any]) -> dict[str, Any]:
         """
         Compute COPO Loss = DPO Loss + Exploration Bonus.
         """
-        # Unpack
-        chosen_ids = batch["chosen_input_ids"]
-        chosen_mask = batch["chosen_attention_mask"]
-        rejected_ids = batch["rejected_input_ids"]
-        rejected_mask = batch["rejected_attention_mask"]
+        batch_size = batch["chosen_input_ids"].size(0)
+        keys = ["chosen", "rejected"]
+        if "sample_input_ids" in batch:
+            keys.append("sample")
 
-        all_ids = torch.cat([chosen_ids, rejected_ids], dim=0)
-        all_mask = torch.cat([chosen_mask, rejected_mask], dim=0)
+        def combine(field):
+            return torch.cat([batch[f"{key}_{field}"] for key in keys])
 
-        # 1. Policy Forward
-        # We need hidden states for CFN
-        policy_model = self.policy_model
-        assert isinstance(policy_model, nn.Module)
-        policy_out = policy_model(
-            input_ids=all_ids,
-            attention_mask=all_mask,
-            output_hidden_states=True,
-            return_dict=True,
-        )
-        # Summed over the sequence, not per token. COPOLoss slices this as [2B] and
-        # multiplies it by a [B] exploration bonus, so a [2B, S] tensor fails to
-        # broadcast; it is also the DPO objective's own quantity, log p(sequence), which
-        # is what ipo.py computes the same way. get_log_probs has already zeroed the
-        # masked positions, so the sum runs over completion tokens only.
-        policy_log_probs = self.get_log_probs(
-            policy_out.logits,
-            torch.cat([batch["chosen_labels"], batch["rejected_labels"]], dim=0),
-        ).sum(dim=-1)
+        ids, mask, labels = combine("input_ids"), combine("attention_mask"), combine("labels")
+        split = 2 * batch_size
+        # Direct preference-only callers have no unranked draw and use DPO alone.
+        features = self._features(ids[split:], mask[split:]) if len(keys) == 3 else None
 
-        # 2. Reference Forward
+        def sequence_scores(model):
+            output = model(input_ids=ids, attention_mask=mask)
+            logits = output.logits if hasattr(output, "logits") else output[0] if isinstance(output, tuple) else output
+            return self.get_log_probs(logits, labels).float().sum(-1)
+
         with torch.no_grad():
-            ref_out = self.ref_model(input_ids=all_ids, attention_mask=all_mask)
-            if hasattr(ref_out, "logits"):
-                ref_logits = ref_out.logits
-            elif isinstance(ref_out, tuple):
-                ref_logits = ref_out[0]
-            else:
-                ref_logits = ref_out
-
-            ref_log_probs = self.get_log_probs(
-                ref_logits,
-                torch.cat([batch["chosen_labels"], batch["rejected_labels"]], dim=0),
-            ).sum(dim=-1)
-
-        # 3. DPO Loss Calculation
-        batch_size = chosen_ids.size(0)
-
-        # 4. Exploration Bonus (Only for CHOSEN responses)
-        # Extract hidden features for chosen
-        last_hidden = policy_out.hidden_states[-1]
-        chosen_hidden = last_hidden[:batch_size]
-
-        seq_len = chosen_mask.size(1) - 1 - chosen_mask.long().flip(1).argmax(1)
-        seq_len = torch.clamp(seq_len, min=0, max=chosen_hidden.size(1) - 1)
-        chosen_feats = chosen_hidden[torch.arange(batch_size), seq_len]
-
-        # Compute Loss using COPOLoss
+            reference = sequence_scores(self.ref_model)
+        policy = sequence_scores(self.policy_model)
         total_loss, metrics = self.loss_fn(
-            policy_log_probs=policy_log_probs,
-            ref_log_probs=ref_log_probs,
-            chosen_hidden_states=chosen_feats,
+            policy_log_probs=policy[:split],
+            ref_log_probs=reference[:split],
+            sample_features=features,
             cfn_model=self.cfn,
             batch_size=batch_size,
+            sample_log_ratio=policy[split:] - reference[split:],
         )
 
         # COPOLoss detaches every entry in `metrics`, including "loss", because they are
@@ -591,17 +580,16 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
 
         # 2. Score
         logger.info("Scoring responses...")
+        responses = [group + list(self.original_pairs.get(prompt, ())) for prompt, group in zip(prompts, responses)]
         rewards = self.score_responses(prompts, responses)
 
         # 3. Create Pairs & Collect VISITED states
         raw_data, all_visited_texts = self.create_preference_pairs(prompts, responses, rewards)
 
+        self.train_cfn(all_visited_texts)
         if not raw_data:
             logger.warning("No preference pairs created (insufficient margin/samples).")
             return {}
-
-        # 4. Update CFN on ALL visited states
-        self.train_cfn(all_visited_texts)
 
         # 5. Train Policy
         dataset = PreferenceDataset(raw_data)
@@ -663,7 +651,12 @@ class COPOAlgorithm(BaseRLHFAlgorithm):
         if "cfn_optimizer" in state:
             self.cfn_optimizer.load_state_dict(state["cfn_optimizer"])
         if "cfn_buffer" in state:
-            self.cfn_buffer.buffer = deque(state["cfn_buffer"], maxlen=self.config.cfn_buffer_size)
+            self.cfn_buffer.buffer.clear()
+            for visit in state["cfn_buffer"]:
+                if isinstance(visit, torch.Tensor):  # Pre-target checkpoints
+                    self.cfn_buffer.push(visit.unsqueeze(0))
+                else:
+                    self.cfn_buffer.buffer.append(visit)
 
 
 def create_copo(

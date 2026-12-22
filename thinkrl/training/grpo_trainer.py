@@ -462,6 +462,7 @@ class GRPOTrainer:
                     temperature=self.generation_config.temperature,
                     top_p=getattr(self.generation_config, "top_p", 1.0),
                     top_k=getattr(self.generation_config, "top_k", 50),
+                    repetition_penalty=getattr(self.generation_config, "repetition_penalty", 1.0),
                     num_return_sequences=self.generation_config.num_return_sequences,
                     pad_token_id=self.tokenizer.pad_token_id,
                     eos_token_id=self.tokenizer.eos_token_id,

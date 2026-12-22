@@ -145,7 +145,7 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
             v_out = self.value_model(input_ids=input_ids, attention_mask=attention_mask)
             if isinstance(v_out, dict):
                 return v_out["values"] if "values" in v_out else v_out["logits"].squeeze(-1)
-            return v_out.squeeze(-1)
+            return v_out.squeeze(-1) if v_out.ndim == 3 else v_out
         else:
             if outputs is None:
                 outputs = self.policy_model(input_ids=input_ids, attention_mask=attention_mask)
@@ -246,16 +246,8 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
             # Align shapes
             old_values = self.align_values_to_log_probs(old_values, old_log_probs)
 
-        # Construct dense rewards if sparse
-        dense_rewards = torch.zeros_like(old_values)
-        if rewards.dim() == 1:
-            # Assign sparse reward to last token
-            last_indices = attention_mask.sum(dim=1) - 1
-            # Clamp to ensure indices are valid
-            last_indices = last_indices.clamp(max=dense_rewards.size(1) - 1)
-            dense_rewards[torch.arange(batch_size), last_indices] = rewards
-        else:
-            dense_rewards = rewards
+        actions = self.completion_mask(labels, attention_mask)
+        dense_rewards = self.action_rewards(rewards, actions)
 
         # --- 2. Decoupled GAE ---
 
@@ -263,14 +255,14 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
         # This reduces bias for the value function (Monte Carlo-like targets)
         lambdas_critic = torch.ones(batch_size, device=device) * self.config.lambda_value
         adv_critic = self.compute_adaptive_gae(
-            dense_rewards, old_values, lambdas_critic, action_mask=attention_mask
+            dense_rewards, old_values, lambdas_critic, action_mask=actions
         )
         returns = adv_critic + old_values
 
         # B) Policy Advantages: Use Adaptive Lambda
         # Calculate response lengths (number of generated tokens)
         # Assuming labels have -100 for prompt/pad, count valid tokens
-        valid_tokens_mask = labels != -100
+        valid_tokens_mask = actions
         seq_lengths = valid_tokens_mask.sum(dim=1).float()
 
         # Formula: lambda = 1 - 1 / (alpha * length)
@@ -280,7 +272,7 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
         lambdas_policy = lambdas_policy.clamp(min=0.0, max=1.0)
 
         advantages = self.compute_adaptive_gae(
-            dense_rewards, old_values, lambdas_policy, action_mask=attention_mask
+            dense_rewards, old_values, lambdas_policy, action_mask=actions
         )
 
         # --- 3. Training Loop ---
@@ -292,7 +284,7 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
             old_values,
             advantages,
             returns,
-            rewards if rewards.dim() == 1 else rewards.sum(dim=1),  # Keep scalar rewards for LM loss check
+            rewards if rewards.dim() == 1 else dense_rewards.sum(dim=1),  # Keep scalar rewards for LM loss check
         )
         dataloader = DataLoader(dataset, batch_size=self.config.batch_size, shuffle=True)
 
@@ -318,11 +310,7 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
                 ) = (x.to(device) for x in mb)
 
                 if self.config.normalize_advantages:
-                    # Token-level normalization often better for VAPO/Reasoning
-                    mask = mb_labels != -100
-                    adv_mean = (mb_advantages * mask).sum() / mask.sum()
-                    adv_std = torch.sqrt(((mb_advantages - adv_mean) ** 2 * mask).sum() / mask.sum())
-                    mb_advantages = (mb_advantages - adv_mean) / (adv_std + 1e-8)
+                    mb_advantages = self.normalize_actions(mb_advantages, self.completion_mask(mb_labels, mb_mask))
 
                 training_batch = {
                     "input_ids": mb_input_ids,
@@ -366,7 +354,7 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
         new_values = self.align_values_to_log_probs(self.forward_value(input_ids, attention_mask, outputs), new_log_probs)
 
         # 2. Token Masking
-        token_mask = labels != -100
+        token_mask = self.completion_mask(labels, attention_mask)
 
         # 3. LM Loss Calculation (Auxiliary)
         # Identify correct samples
@@ -417,7 +405,7 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
                 logits = full_output.logits
             else:
                 logits = outputs["logits"] if isinstance(outputs, dict) else outputs
-            entropy_loss = self.entropy_loss_fn(logits, action_mask=token_mask)
+            entropy_loss = self.entropy_loss_fn(logits[:, :-1], action_mask=token_mask[:, 1:])
         else:
             entropy_loss = torch.zeros((), device=input_ids.device)
 

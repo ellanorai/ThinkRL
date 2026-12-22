@@ -53,9 +53,9 @@ def test_non_terminal_targets_stay_on_the_reward_scale():
     seen = _capture_training_batches(algorithm, _rollout_batch())
     returns = torch.cat([s["returns"] for s in seen])
 
-    positive = returns[returns[:, -1] > 0]
+    positive = returns[returns[:, -1] > 0, 1:]  # The first input has no preceding action.
     assert positive.numel(), "expected one sequence with a positive terminal reward"
-    # gamma=0.99, lambda=0.95 over three steps keeps the earlier targets close to 10.0,
+    # gamma=0.99, lambda=0.95 over two actions keeps the earlier targets close to 10.0,
     # where the whitened form put them near 1.8.
     assert positive.min().item() > 8.0
 
