@@ -268,6 +268,7 @@ def main():
             "learning_rate": args.lr,
             "lora_r": args.lora_r,
             "lora_alpha": args.lora_alpha,
+            "lora_dropout": 0.0,
         },
     }
 
@@ -295,7 +296,7 @@ def main():
     lora_cfg = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
-        lora_dropout=0.05 if name == "dr_grpo" and not strict else 0.0,
+        lora_dropout=0.0,
         bias="none",
         task_type="CAUSAL_LM",
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
@@ -340,18 +341,23 @@ def main():
     lora_snapshot = {n: p.detach().float().cpu().clone() for n, p in model.named_parameters() if p.requires_grad}
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.0, foreach=False)
-    legacy_dr = name == "dr_grpo" and not strict
     gen_cfg = GenerationConfig(
         max_new_tokens=args.max_new_tokens,
         num_return_sequences=args.group_size,
-        temperature=0.8 if legacy_dr else 1.0,
-        top_k=50 if legacy_dr else 0,
-        top_p=0.95 if legacy_dr else 1.0,
+        temperature=1.0,
+        top_k=0,
+        top_p=1.0,
+        repetition_penalty=1.0,
         do_sample=True,
         pad_token_id=tok.pad_token_id,
         eos_token_id=tok.eos_token_id,
     )
 
+    if name not in {"ipo", "orpo", "dpo"}:
+        report["training_sampling"] = {
+            key: getattr(gen_cfg, key) for key in ("temperature", "top_k", "top_p", "repetition_penalty")
+        }
+        print("Training sampling", report["training_sampling"], flush=True)
     torch.cuda.reset_peak_memory_stats()
     t_train = time.time()
     model.config.use_cache = True

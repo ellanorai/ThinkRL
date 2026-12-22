@@ -203,7 +203,14 @@ class STaRTrainer:
         # Actor.generate supplies its own defaults, overriding the requested generation budget.
         model = self.model.model if isinstance(self.model, Actor) else self.model
         outputs = model.generate(
-            input_ids=inputs.input_ids, attention_mask=inputs.attention_mask, generation_config=self.generation_config
+            input_ids=inputs.input_ids,
+            attention_mask=inputs.attention_mask,
+            generation_config=self.generation_config,
+            # Explicit arguments take precedence over model-specific sampling defaults.
+            repetition_penalty=self.generation_config.repetition_penalty,
+            temperature=self.generation_config.temperature,
+            top_p=self.generation_config.top_p,
+            top_k=self.generation_config.top_k,
         )
         rollout = local_rollout(outputs, inputs.attention_mask, 1, self.tokenizer.eos_token_id)
         completions = self.tokenizer.batch_decode(rollout["generated_ids"], skip_special_tokens=True)

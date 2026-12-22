@@ -33,7 +33,17 @@ def test_lora(name, tmp_path, monkeypatch):
         bos_token_id=2,
     )
     base = LlamaForCausalLM(cfg)
+    base.generation_config.repetition_penalty = 1.1
     base.save_pretrained(tmp_path)
+    penalties = []
+    prepare = base._prepare_generation_config
+
+    def record_generation(*args, **kwargs):
+        config, rest = prepare(*args, **kwargs)
+        penalties.append(config.repetition_penalty)
+        return config, rest
+
+    monkeypatch.setattr(base, "_prepare_generation_config", record_generation)
     net = get_peft_model(
         base.half().cuda(), LoraConfig(r=4, lora_alpha=8, task_type="CAUSAL_LM", target_modules=["q_proj", "v_proj"])
     )
@@ -100,6 +110,8 @@ def test_lora(name, tmp_path, monkeypatch):
             eos_token_id=1,
         ),
     )
+    if name not in {"dpo", "ipo", "orpo", "copo"}:
+        assert penalties and set(penalties) == {1.0}
     if name == "dapo":
         assert updates == [1, 3]
     assert all(torch.isfinite(p).all() for p in params)
