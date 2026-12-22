@@ -1,4 +1,4 @@
-"""Run the six matched GSM8K jobs on a prepared RTX 4060 machine. No prompts."""
+"""Run the reward-dependent GSM8K jobs on a prepared RTX 4060 machine. No prompts."""
 
 import csv
 from datetime import datetime
@@ -17,7 +17,38 @@ import run_overnight as runner
 
 
 BRANCH = "fix/trainer-audit-colab"
-PRIOR = {"dapo": 102, "grpo": 95, "gspo": 93, "rloo": 92, "reinforce_pp": 86, "kto": 76}
+# Only the three fixed-pair trainers bypass the GSM8K training grader.
+JOBS = (
+    "dr_grpo",
+    "dapo",
+    "grpo",
+    "gspo",
+    "rloo",
+    "reinforce_pp",
+    "kto",
+    "vapo",
+    "ppo",
+    "reinforce",
+    "copo",
+    "papo",
+    "prime",
+    "star",
+)
+# Latest locally verified historical counts on these 250 questions. Different
+# training protocols and hardware make these descriptive comparisons only.
+PRIOR = {
+    "dr_grpo": 109,
+    "dapo": 102,
+    "grpo": 95,
+    "gspo": 93,
+    "rloo": 92,
+    "reinforce_pp": 86,
+    "kto": 76,
+    "vapo": 94,
+    "ppo": 19,
+    "reinforce": 11,
+    "copo": 6,
+}
 REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
 ROW_HASH = "2605fd31c6b2746570e3cc900a7fe8dab8111732b051218d58c54f4e9bd35d5d"
 PROMPT_HASH = "92dcd7a1bea5a5bfce6deb86bec198034f552239366b6538e986b1bc29745c06"
@@ -88,12 +119,18 @@ def compare(folder):
                 "optimizer_steps",
             ]
         )
-        for name, previous in PRIOR.items():
+        for name in JOBS:
+            previous = PRIOR.get(name)
             try:
                 result = json.loads((folder / "jobs" / name / "results.json").read_text(encoding="utf8"))
                 score, train = result[name], result["training"]
                 if (
-                    result["model_revision"] != REVISION
+                    result["algorithm"] != name
+                    or result["model_revision"] != REVISION
+                    or result["hyperparams"]["reward_rule"] != "correct_only_v2"
+                    or result["hyperparams"]["format_bonus"] != 0
+                    or (name == "copo" and result["hyperparams"]["ranker"] != "training_target")
+                    or (name != "copo" and train["format_only"] != 0)
                     or result["prompt_sha256"] != PROMPT_HASH
                     or result["base"]["total"] != 250
                     or result["base_source"]["gpu"] != result["gpu"]
@@ -101,7 +138,7 @@ def compare(folder):
                     or result["training_sampling"] != dict(temperature=1.0, top_k=0, top_p=1.0, repetition_penalty=1.0)
                     or not train["weights_changed"]
                 ):
-                    raise ValueError("Unmatched settings, base score or unchanged weights")
+                    raise ValueError("Unmatched settings, rewards, base score or unchanged weights")
                 hits = score["correct"]
                 base = result["base"]["correct"]
                 table.writerow(
@@ -114,11 +151,11 @@ def compare(folder):
                         round((base - 86) * 0.4, 1),
                         result["base_strict"]["correct"],
                         hits,
-                        round((hits - previous) * 0.4, 1),
+                        round((hits - previous) * 0.4, 1) if previous is not None else None,
                         round((hits - base) * 0.4, 1),
                         result["trained_strict"]["correct"],
                         score["avg_chars"],
-                        train["format_only"],
+                        train.get("format_only"),
                         train["steps"],
                     ]
                 )
@@ -155,6 +192,7 @@ def main():
     env = runner.environment()
     env.update(HF_HUB_DISABLE_INTERACTIVE="1", TOKENIZERS_PARALLELISM="false")
     print(f"Output folder {folder}", flush=True)
+    print(f"Queued {len(JOBS)} trainers: {', '.join(JOBS)}", flush=True)
     if os.name == "nt":
         import ctypes
 
@@ -180,14 +218,14 @@ def main():
                     "--group-size",
                     "2",
                     "--methods",
-                    *PRIOR,
+                    *JOBS,
                 )
             except Exception:
                 if not checks.exists():
                     raise
                 show(traceback.format_exc())
         results = json.loads(checks.read_text(encoding="utf8"))["results"]
-        ready = [name for name in PRIOR if results.get(name, {}).get("weight_delta", 0) > 0]
+        ready = [name for name in JOBS if results.get(name, {}).get("weight_delta", 0) > 0]
         print("Passed controlled checks", ready, flush=True)
         if ready:
             env["HF_HUB_OFFLINE"] = "1"

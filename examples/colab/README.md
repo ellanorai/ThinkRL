@@ -1,6 +1,6 @@
 # Compare ThinkRL trainers on GSM8K
 
-## Six-job RTX 4060 handoff
+## RTX 4060 handoff for 14 trainers
 
 The launcher checks the local branch before it imports GPU dependencies. It never switches branches or pulls updates.
 Use a current checkout of `fix/trainer-audit-colab`. See [the CPU review](CPU_REVIEW.md).
@@ -15,10 +15,18 @@ python examples/colab/run_4060.py
 Leave the terminal open. On Windows the launcher requests that the system stay awake.
 Keep the machine powered and the lid open. The launcher checks the GPU, versions, rows and prompt hash.
 Each method must pass a short controlled reward check before the full queue.
-The queue runs DAPO, GRPO, GSPO, RLOO, REINFORCE++ and KTO in separate processes with live progress.
+The queue starts with Dr. GRPO, then runs DAPO, GRPO, GSPO, RLOO, REINFORCE++, KTO,
+VAPO, PPO, REINFORCE, COPO, PAPO, PRIME and STaR. Jobs run one at a time with live progress.
+The full queue can exceed one night. The script saves each completed job immediately.
+PRIME and STaR use the revised grader even though the old bonus alone did not change their labels.
+KTO also has a new loss. COPO uses a training-target verifier. STaR generates one rationale
+at a time and can retry with a hint. It does not use groups of two.
+DPO, IPO and ORPO use fixed preference pairs. Their training inputs did not change.
+Their historical scores would need fresh evaluation or rescoring for a comparison under the new grader.
 It uses the 128/250 split, group size 2, seed 42, a 256-token limit and binary numeric rewards with legacy parsing.
 Each launch creates a separate directory. The first successful evaluation measures the base on the 4060.
 Later jobs reuse that score. The CSV shows the difference from the historical 3050 base separately.
+Blank historical fields mean no verified matching result is available. COPO has no format-only reward counter.
 Old and new scores can differ because of sampling, grading, rewards, hardware and algorithm changes.
 
 Send the single `outputs/gsm8k-4060-*.zip` printed at the end. It contains comparison.csv, individual score files,
