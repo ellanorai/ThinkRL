@@ -164,11 +164,11 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
             tensor = tensor[mask.bool()]
 
         # If tensor is empty (e.g. all masked), handle gracefully
-        if tensor.numel() == 0:
+        if not dist.is_initialized() and tensor.numel() == 0:
             return torch.tensor(0.0, device=tensor.device), torch.tensor(1.0, device=tensor.device)
 
         # If tensor has 1 or fewer elements, std is undefined or 0
-        if tensor.numel() <= 1:
+        if not dist.is_initialized() and tensor.numel() <= 1:
             return tensor.mean(), torch.tensor(1.0, device=tensor.device)
 
         # If not distributed, standard mean/std. correction=0 gives the population standard
@@ -189,6 +189,8 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
         dist.all_reduce(local_count, op=dist.ReduceOp.SUM)
 
         # Compute global stats
+        if local_count < 2:
+            return local_sum, torch.ones_like(local_sum)
         global_mean = local_sum / local_count
         global_var = (local_sq_sum / local_count) - (global_mean**2)
         global_std = torch.sqrt(torch.clamp(global_var, min=1e-8))
@@ -227,11 +229,7 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
         rewards = batch["rewards"].float()  # [B]
         old_log_probs = batch["old_log_probs"]  # [B, S]
 
-        # Token mask (completion only)
-        if "labels" in batch:
-            token_mask = (labels != -100).float()
-        else:
-            token_mask = attention_mask.float()  # Fallback
+        token_mask = self.completion_mask(labels, attention_mask).float()
 
         # --- 1. Current Policy Forward ---
         # policy_engine handles train mode automatically
@@ -291,9 +289,9 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
         else:
             # --- Variant 2: REINFORCE++ w/ Baseline (k>1) ---
             group_size = self.config.group_size
-            assert (
-                batch_size % group_size == 0
-            ), f"Batch size {batch_size} must be divisible by group size {group_size}"
+            assert batch_size % group_size == 0, (
+                f"Batch size {batch_size} must be divisible by group size {group_size}"
+            )
 
             advantages_centered = center_group_rewards(rewards, group_size).flatten()
 
@@ -326,15 +324,11 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
 
         # --- 4. Entropy Bonus ---
         # Add entropy bonus to prevent collapse (L_total - coeff * Entropy)
-        # NOTE: This uses an approximation: -E[log p(a)] instead of true entropy -sum(p log p).
-        # True entropy requires full logits which may not be available from Actor wrapper.
-        # This approximation is valid for sampled actions and is commonly used in RL.
         if self.config.entropy_coeff > 0:
-            if token_mask.sum() > 0:
-                # Approximate entropy using negative log-probs of sampled actions
-                entropy = -(log_probs * token_mask).sum() / token_mask.sum()
-            else:
-                entropy = torch.tensor(0.0, device=input_ids.device)
+            # Weight sampled actions by pi/old so the entropy gradient includes
+            # the derivative of the sampling distribution.
+            importance = (log_probs.float() - old_log_probs.detach().float()).clamp(-20, 20).exp()
+            entropy = -(importance * log_probs * token_mask).sum() / token_mask.sum().clamp_min(1)
 
             # We want to Maximize entropy -> Minimize -Entropy
             entropy_loss = -self.config.entropy_coeff * entropy
@@ -349,7 +343,9 @@ class REINFORCEPPAlgorithm(BaseRLHFAlgorithm):
             metrics["reward_std"] = (
                 rewards.std().detach() if rewards.numel() > 1 else torch.tensor(0.0, device=rewards.device)
             )
-            metrics["advantages_mean"] = advantages_expanded[token_mask.bool()].mean().detach()
+            metrics["advantages_mean"] = (
+                (advantages_expanded * token_mask).sum() / token_mask.sum().clamp_min(1)
+            ).detach()
 
         # Return TENSOR loss for backprop, and detached metrics for logging
         return {"loss": total_loss, "metrics": metrics}

@@ -40,7 +40,9 @@ def papo(
     ] = "hf",
     output_dir: Annotated[Path, Option("--output-dir", "-o", help="Output directory")] = Path("./papo_output"),
     learning_rate: Annotated[float, Option("--learning-rate", "--lr", help="Learning rate")] = 1e-6,
-    kl_coeff: Annotated[float, Option("--kl-coeff", help="KL penalty coefficient vs. ref model (0 disables it)")] = 0.04,
+    kl_coeff: Annotated[
+        float, Option("--kl-coeff", help="KL penalty coefficient vs. ref model (0 disables it)")
+    ] = 0.04,
     clip_range: Annotated[float, Option("--clip-range", help="GRPO surrogate clip epsilon")] = 0.2,
     gamma: Annotated[float, Option("--gamma", help="Implicit Perception Loss coefficient")] = 0.01,
     eta: Annotated[float, Option("--eta", help="Double Entropy Loss coefficient")] = 0.03,
@@ -126,7 +128,9 @@ def papo(
         model, model_type="actor", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False
     )
     ref_model_inst = (
-        get_model(ref_model, model_type="ref", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False)
+        get_model(
+            ref_model, model_type="ref", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False
+        )
         if ref_model
         else None
     )
@@ -179,6 +183,7 @@ def papo(
             max_new_tokens=max_new_tokens,
             do_sample=True,
             temperature=1.0,
+            top_k=0,
             pad_token_id=tokenizer.pad_token_id,
             eos_token_id=tokenizer.eos_token_id,
             num_return_sequences=group_size,

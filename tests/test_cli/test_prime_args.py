@@ -59,8 +59,7 @@ def test_prime_ref_and_prm_flags_load_their_own_models(mock_trainer, mock_get_mo
     runner.invoke(app, [*BASE, "--ref-model", "some/ref", "--prm-model", "some/prm"])
 
     model_types = [kwargs["model_type"] for _, kwargs in mock_get_model.call_args_list]
-    assert model_types.count("actor") == 1
-    assert model_types.count("ref") == 2
+    assert model_types == ["actor", "ref", "actor"]
 
 
 def test_prime_beta_and_clip_epsilon_reach_the_config(mock_trainer, mock_get_model, mock_dataset, mock_tokenizer):

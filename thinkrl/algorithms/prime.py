@@ -29,6 +29,7 @@ import torch.nn as nn
 from torch.optim import Optimizer
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
+from thinkrl.algorithms.policy_update import step_policy
 from thinkrl.models.loss import PolicyLoss, PRIMELoss
 from thinkrl.utils.logging import get_logger
 
@@ -63,9 +64,7 @@ class PRIMEConfig:
 
     def __post_init__(self):
         if self.advantage_estimator not in ("rloo", "reinforce"):
-            raise ValueError(
-                f"advantage_estimator must be 'rloo' or 'reinforce', got {self.advantage_estimator!r}"
-            )
+            raise ValueError(f"advantage_estimator must be 'rloo' or 'reinforce', got {self.advantage_estimator!r}")
         if self.advantage_estimator == "reinforce":
             raise NotImplementedError(
                 "Only the 'rloo' advantage estimator is implemented. "
@@ -137,12 +136,17 @@ class PRIMEAlgorithm(BaseRLHFAlgorithm):
         if prm_model is None:
             logger.info("PRIME: No PRM model provided. Cloning reference model as Implicit PRM.")
             self.prm_model = copy.deepcopy(self.ref_model)
+            # A frozen reference may contain adapters. Mirror the policy mask.
+            trainable = {name: p.requires_grad for name, p in self.policy_model.named_parameters()}
+            for name, p in self.prm_model.named_parameters():
+                p.requires_grad_(trainable.get(name, True))
         else:
             self.prm_model = prm_model
 
         # PRM needs gradients
         self.prm_model.train()
-        self.prm_model.requires_grad_(True)
+        if not any(p.requires_grad for p in self.prm_model.parameters()):
+            raise ValueError("PRIME requires trainable PRM parameters")
 
         # PRM Optimizer (Separate from Policy Optimizer)
         self.prm_optimizer = torch.optim.AdamW(self.prm_model.parameters(), lr=config.prm_learning_rate)
@@ -195,7 +199,7 @@ class PRIMEAlgorithm(BaseRLHFAlgorithm):
         # Completion Mask (ignore prompt)
         # Assuming labels have -100 for prompt, or we construct mask dynamically
         if "labels" in batch:
-            action_mask = (batch["labels"] != -100).float()
+            action_mask = self.completion_mask(batch["labels"], attention_mask).float()
         else:
             # Fallback: Treat all non-padding as action (risky if prompt not masked)
             action_mask = attention_mask.float()
@@ -212,8 +216,7 @@ class PRIMEAlgorithm(BaseRLHFAlgorithm):
         self.prm_optimizer.zero_grad()
         loss.backward()
         # Optional: Clip grad norm for PRM
-        nn.utils.clip_grad_norm_(self.prm_model.parameters(), 1.0)
-        self.prm_optimizer.step()
+        step_policy(self.prm_model, self.prm_optimizer, 1.0)
 
         return {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in metrics.items()}
 
@@ -242,17 +245,13 @@ class PRIMEAlgorithm(BaseRLHFAlgorithm):
             )
         num_groups = batch_size // group_size
 
-        # 1. Process Reward Advantage (Token-level RLOO)
-        # Shape: [G, K, S]
-        proc_r = implicit_rewards.view(num_groups, group_size, seq_len)
-
-        # Calculate Leave-One-Out Mean for Process Rewards
-        # Sum over K dim, subtract self, divide by K-1
-        sum_proc_r = proc_r.sum(dim=1, keepdim=True)  # [G, 1, S]
-        loo_mean_proc = (sum_proc_r - proc_r) / (group_size - 1)
-
-        # A_process_t = r_phi_t - baseline_t
-        adv_process = proc_r - loo_mean_proc
+        # Eq. 5 subtracts one scalar per peer response. Its mean over
+        # actions must exclude the prompt and padding of that peer.
+        mask = action_mask.bool().reshape(num_groups, group_size, seq_len)
+        proc_r = implicit_rewards.float().reshape_as(mask).masked_fill(~mask, 0)
+        means = proc_r.sum(-1, keepdim=True) / mask.sum(-1, keepdim=True).clamp_min(1)
+        loo_mean_proc = (means.sum(1, keepdim=True) - means) / (group_size - 1)
+        adv_process = (proc_r - loo_mean_proc).masked_fill(~mask, 0)
 
         # Paper Eq 5: A_t = Sum_{s=t}^{T} gamma^(s-t) * (r_s - b_s)
         if self.config.gamma == 1.0:
@@ -314,7 +313,7 @@ class PRIMEAlgorithm(BaseRLHFAlgorithm):
 
         # Get action mask (completion only)
         if "labels" in batch:
-            action_mask = (batch["labels"] != -100).float()
+            action_mask = self.completion_mask(batch["labels"], attention_mask).float()
         else:
             action_mask = attention_mask.float()  # Fallback
 
@@ -353,10 +352,7 @@ class PRIMEAlgorithm(BaseRLHFAlgorithm):
 
             loss.backward()
 
-            if self.config.clip_grad_norm > 0:
-                nn.utils.clip_grad_norm_(self.policy_model.parameters(), self.config.clip_grad_norm)
-
-            self.optimizer.step()
+            step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
             policy_metrics_list.append({k: v.item() for k, v in pol_metrics.items()})
 
         # Average policy metrics
@@ -389,7 +385,7 @@ class PRIMEAlgorithm(BaseRLHFAlgorithm):
             ref_log_probs = self.get_log_probs(ref_outputs, input_ids)
 
         if "labels" in batch:
-            action_mask = (batch["labels"] != -100).float()
+            action_mask = self.completion_mask(batch["labels"], attention_mask).float()
         else:
             action_mask = attention_mask.float()
 

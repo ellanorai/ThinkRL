@@ -88,20 +88,6 @@ class GRPOTrainer:
 
         self.config = config
 
-        # A group of outputs per prompt (G samples). Read off whichever config is in play,
-        # since a non-GRPO algorithm may not define group_size at all.
-        source_config = getattr(algorithm, "config", None) if algorithm is not None else config
-        num_return_sequences = getattr(source_config, "group_size", None) or GRPOConfig().group_size
-
-        self.generation_config = generation_config or GenerationConfig(
-            max_new_tokens=256,
-            do_sample=True,
-            temperature=1.0,
-            pad_token_id=tokenizer.pad_token_id,
-            eos_token_id=tokenizer.eos_token_id,
-            num_return_sequences=num_return_sequences,
-        )
-
         # Create Algorithm
         if algorithm is not None:
             self.algorithm = algorithm
@@ -115,6 +101,26 @@ class GRPOTrainer:
             self.algorithm = GRPOAlgorithm(
                 policy_model=model, ref_model=ref_model, optimizer=optimizer, config=config, **algo_kwargs
             )
+
+        # Use the resolved factory config. Only group-based methods need
+        # multiple samples by default. PRIME names its group size separately.
+        source_config = self.algorithm.config
+        group = getattr(source_config, "group_size", None) or getattr(
+            source_config, "num_generations_per_prompt", None
+        )
+        num_return_sequences = group or 1
+        self.generation_config = generation_config or GenerationConfig(
+            max_new_tokens=getattr(source_config, "max_new_tokens", 256),
+            do_sample=True,
+            temperature=getattr(source_config, "temperature", 1.0),
+            top_k=0,
+            pad_token_id=tokenizer.pad_token_id,
+            eos_token_id=tokenizer.eos_token_id,
+            num_return_sequences=num_return_sequences,
+        )
+
+        if group and self.generation_config.num_return_sequences != group:
+            raise ValueError("num_return_sequences must match the algorithm's group size")
 
         # Ensure we bind to the instantiated config in the algorithm
         self.config = self.algorithm.config

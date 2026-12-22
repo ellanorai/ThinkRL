@@ -67,20 +67,6 @@ class ReinforcePPTrainer:
         self.use_vllm = use_vllm
         self.vllm_client = None
 
-        # Setup generation config
-        num_return_sequences = 1
-        if config and config.mode == "baseline":
-            num_return_sequences = config.group_size
-
-        self.generation_config = generation_config or GenerationConfig(
-            max_new_tokens=128,
-            do_sample=True,
-            temperature=1.0,
-            pad_token_id=tokenizer.pad_token_id,
-            eos_token_id=tokenizer.eos_token_id,
-            num_return_sequences=num_return_sequences,
-        )
-
         # Create Algorithm
         if config is None:
             # Create from simple args
@@ -94,6 +80,21 @@ class ReinforcePPTrainer:
                 optimizer=optimizer,
                 config=config,
             )
+
+        config = self.algorithm.config
+        num_return_sequences = config.group_size if config.mode == "baseline" else 1
+        self.generation_config = generation_config or GenerationConfig(
+            max_new_tokens=128,
+            do_sample=True,
+            temperature=1.0,
+            top_k=0,
+            pad_token_id=tokenizer.pad_token_id,
+            eos_token_id=tokenizer.eos_token_id,
+            num_return_sequences=num_return_sequences,
+        )
+
+        if self.generation_config.num_return_sequences != num_return_sequences:
+            raise ValueError("num_return_sequences must match REINFORCE++ mode and group size")
 
         # Ensure models are on device
         self.algorithm.to(self.device)

@@ -84,6 +84,11 @@ def dapo(
         typer.echo("Error: --kl-coeff > 0 requires a reference model (`--ref-model`).", err=True)
         raise typer.Exit(code=1)
 
+    if kl_coeff != 0:
+        raise typer.BadParameter("DAPO does not implement a KL penalty. Set --kl-coeff 0.")
+    if max_new_tokens < 2:
+        raise typer.BadParameter("DAPO needs at least two generation tokens.")
+
     from thinkrl.utils import set_seed
 
     set_seed(seed)
@@ -100,7 +105,9 @@ def dapo(
         model, model_type="actor", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False
     )
     ref_model_inst = (
-        get_model(ref_model, model_type="ref", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False)
+        get_model(
+            ref_model, model_type="ref", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False
+        )
         if ref_model
         else None
     )
@@ -141,6 +148,8 @@ def dapo(
         config=DAPOConfig(
             learning_rate=learning_rate,
             beta=kl_coeff,
+            max_len=max_new_tokens,
+            cache_len=max(1, max_new_tokens // 4),
             epsilon_low=epsilon_low,
             epsilon_high=epsilon_high,
             group_size=group_size,
@@ -150,6 +159,7 @@ def dapo(
             max_new_tokens=max_new_tokens,
             do_sample=True,
             temperature=1.0,
+            top_k=0,
             pad_token_id=tokenizer.pad_token_id,
             eos_token_id=tokenizer.eos_token_id,
             num_return_sequences=group_size,

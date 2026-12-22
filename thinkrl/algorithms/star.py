@@ -23,6 +23,7 @@ import torch.nn as nn
 from torch.optim import Optimizer
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
+from thinkrl.algorithms.policy_update import step_policy
 from thinkrl.models.loss import SFTLoss
 from thinkrl.utils.logging import get_logger
 
@@ -129,16 +130,11 @@ class STaRAlgorithm(BaseRLHFAlgorithm):
 
         loss.backward()
 
-        grad_norm = nn.utils.clip_grad_norm_(
-            self.policy_model.parameters(),
-            self.config.clip_grad_norm,
-        )
-
-        self.optimizer.step()
+        grad_norm = step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
 
         # Return scalars
         metrics = {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in loss_dict.items()}
-        metrics["grad_norm"] = grad_norm.item()
+        metrics["grad_norm"] = grad_norm
 
         return metrics
 

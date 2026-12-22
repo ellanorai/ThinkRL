@@ -25,6 +25,10 @@ app = typer.Typer(
 def ppo(
     model: Annotated[str, Option("--model", "-m", help="Policy model name or path")],
     dataset: Annotated[str, Option("--dataset", "-d", help="Prompt dataset name or path")],
+    reward_path: Annotated[
+        Path | None, Option("--reward-fn", exists=True, dir_okay=False, help="Trusted Python file defining reward_fn")
+    ] = None,
+    target_column: Annotated[str, Option("--target-column")] = "answer",
     reward_model: Annotated[
         str | None, Option("--reward-model", "-r", help="Reward model name or path, used to score completions")
     ] = None,
@@ -70,7 +74,7 @@ def ppo(
     typer.echo("ThinkRL Proximal Policy Optimization (PPO)")
     typer.echo("=" * 60)
     typer.echo(f"Model: {model}")
-    typer.echo(f"Reward Model: {reward_model if reward_model else 'none (dummy len-based reward)'}")
+    typer.echo(f"Reward Model: {reward_model if reward_model else reward_path or 'none (dummy len-based reward)'}")
     typer.echo(f"Value Model: {value_model if value_model else f'critic head over {model}'}")
     typer.echo(f"Dataset: {dataset}")
     typer.echo(f"Output: {output_dir}")
@@ -115,14 +119,23 @@ def ppo(
         tokenizer=tokenizer,
         split=dataset_split,
         prompt_column=prompt_column,
+        target_column=target_column,
         source=source,
         max_length=max_length,
         max_samples=max_samples,
         dataset_config=dataset_config,
     )
 
-    if reward_model:
-        reward_model_inst = get_model(reward_model, model_type="reward", require_reward_head=True, bf16=bf16, trust_remote_code=trust_remote_code)
+    if reward_path is not None:
+        if reward_model:
+            raise typer.BadParameter("Choose either --reward-fn or --reward-model")
+        from thinkrl.cli.reward_callback import load_reward_callback
+
+        reward_fn = load_reward_callback(reward_path)
+    elif reward_model:
+        reward_model_inst = get_model(
+            reward_model, model_type="reward", require_reward_head=True, bf16=bf16, trust_remote_code=trust_remote_code
+        )
         reward_tokenizer = AutoTokenizer.from_pretrained(reward_model, trust_remote_code=trust_remote_code)
         if reward_tokenizer.pad_token is None:
             reward_tokenizer.pad_token = reward_tokenizer.eos_token
@@ -131,7 +144,9 @@ def ppo(
         def reward_fn(prompts: list[str], completions: list[str], **_kwargs) -> torch.Tensor:
             reward_model_inst.eval()
             texts = [p + c for p, c in zip(prompts, completions, strict=True)]
-            encoded = reward_tokenizer(texts, return_tensors="pt", padding=True, truncation=True, max_length=max_length)
+            encoded = reward_tokenizer(
+                texts, return_tensors="pt", padding=True, truncation=True, max_length=max_length
+            )
             return reward_model_inst(**encoded)
 
     else:
@@ -158,6 +173,7 @@ def ppo(
             max_new_tokens=max_new_tokens,
             do_sample=True,
             temperature=1.0,
+            top_k=0,
             pad_token_id=tokenizer.pad_token_id,
             eos_token_id=tokenizer.eos_token_id,
             num_return_sequences=rollouts_per_prompt,

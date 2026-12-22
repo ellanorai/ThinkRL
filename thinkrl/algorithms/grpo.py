@@ -173,7 +173,7 @@ class GRPOAlgorithm(BaseRLHFAlgorithm):
 
         # 4. Token Mask (completion tokens only)
         # Note: get_log_probs returns padded [B, S], we align mask accordingly
-        token_mask = (labels != -100).float()
+        token_mask = self.completion_mask(labels, attention_mask).float()
         num_tokens = token_mask.sum().clamp(min=1.0)
 
         # 5. Compute KL Divergence (Eq 4) needed for GRPOLoss

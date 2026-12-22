@@ -174,6 +174,11 @@ def main():
     parser.add_argument(
         "--skip-checkpoint", action="store_true", help="Evaluate the merge in memory and keep scores only"
     )
+    parser.add_argument(
+        "--reward-profile",
+        choices=["two-to-one"],
+        help="2 for formatted correct, 1 for other correct, 0 for wrong. Preserve binary PRIME and fixed pairs.",
+    )
     args = parser.parse_args()
     if (
         min(args.train_size, args.eval_size, args.max_new_tokens, args.eval_batch_size, args.lora_r, args.lr) <= 0
@@ -182,9 +187,14 @@ def main():
         parser.error("Use positive settings and group size >= 2")
     name = args.algorithm
     strict = args.scoring == "strict"
+    if args.reward_profile:
+        if strict or args.format_bonus is not None:
+            parser.error("two-to-one requires legacy scoring without --format-bonus")
+        if name not in {"prime", "ipo", "orpo", "dpo"}:
+            args.format_bonus = 1.0
     bonus = 0.0
     if args.format_bonus is not None:
-        if strict or name in {"prime", "copo", "ipo", "orpo", "dpo"} or not 0 <= args.format_bonus <= 1:
+        if strict or name in {"prime", "ipo", "orpo", "dpo"} or not 0 <= args.format_bonus <= 1:
             parser.error("--format-bonus requires a supported online legacy trainer and a value in [0, 1]")
         bonus = args.format_bonus
 
@@ -288,7 +298,11 @@ def main():
         "rows": rows,
         "hyperparams": {
             "format_bonus": bonus,
-            "reward_rule": "correct_only_v2" if name not in {"ipo", "dpo", "orpo"} else "preference_pairs",
+            "reward_rule": "two_to_one"
+            if bonus == 1
+            else "correct_only_v2"
+            if name not in {"ipo", "dpo", "orpo"}
+            else "preference_pairs",
             "train_size": len(rows["train"]),
             "eval_size": len(rows["test"]),
             "group_size": args.group_size,

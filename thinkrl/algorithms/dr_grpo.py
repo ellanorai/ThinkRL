@@ -107,7 +107,7 @@ class DrGRPOAlgorithm(BaseRLHFAlgorithm):
         self.config: DrGRPOConfig = config
 
         # Initialize Loss Functions
-        self.loss_fn = GRPOLoss(clip_eps=config.epsilon, beta=config.kl_coeff)
+        self.loss_fn = GRPOLoss(clip_eps=config.epsilon, beta=config.kl_coeff, per_response=False)
         self.entropy_loss_fn = EntropyLoss(coef=config.entropy_coeff)
 
     def compute_advantages(self, batch: dict[str, Any]) -> torch.Tensor:
@@ -169,7 +169,7 @@ class DrGRPOAlgorithm(BaseRLHFAlgorithm):
             ref_log_probs = log_probs.detach()
 
         # 4. Token Mask (completion tokens only)
-        token_mask = (labels != -100).float()
+        token_mask = self.completion_mask(labels, attention_mask).float()
 
         # 5. Compute KL Divergence (Eq 4) needed for GRPOLoss
         log_ratio_ref = ref_log_probs - log_probs

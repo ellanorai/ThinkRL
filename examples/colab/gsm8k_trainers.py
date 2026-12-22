@@ -69,15 +69,15 @@ def preference_pairs(dataset, solutions, tok, seed):
     return pairs
 
 
-def gsm8k_scorer(dataset, eos, strict):
-    """Use only the prompt's training target, without a learned ranker or format reward."""
-    from benchmark_gsm8k_lora import grade
+def gsm8k_scorer(dataset, eos, strict, bonus=0.0):
+    """Use only the prompt's training target, with the same grading rule as online training."""
+    from benchmark_gsm8k_lora import verified_reward
 
     targets = {row["prompt_text"]: row["target"] for row in dataset}
 
     def score(prompt, response):
         answer = response.removesuffix(eos) if eos else response
-        return float(grade(answer, targets[prompt], strict)[0])
+        return float(verified_reward(answer, targets[prompt], strict, bonus)[0])
 
     return score
 
@@ -139,7 +139,12 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
         pairs = preference_pairs(dataset, solutions, tok, args.seed)
         if name == "copo":
             tok.padding_side = "right"
-            score = gsm8k_scorer(dataset, tok.eos_token, getattr(args, "scoring", "legacy") == "strict")
+            score = gsm8k_scorer(
+                dataset,
+                tok.eos_token,
+                getattr(args, "scoring", "legacy") == "strict",
+                getattr(args, "format_bonus", None) or 0.0,
+            )
             config.batch_size = 1
             config.cfn_batch_size = args.group_size
             trainer = COPOTrainer(
@@ -178,8 +183,15 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
         common["value_model"] = critic
     if name == "rloo":
         config.num_samples = args.group_size
+    if name == "dapo":
+        # The controlled tie test supplies its own synthetic reward groups.
+        config.use_overlong_punishment = not getattr(args, "controlled_rewards", False)
+        config.max_len = max(2, args.max_new_tokens)
+        config.cache_len = max(1, config.max_len // 4)
+        math_settings.update(max_len=config.max_len, cache_len=config.cache_len)
     if name == "dr_grpo":
         config.kl_coeff = 0.0
+        config.max_completion_length = args.max_new_tokens
     if name == "reinforce_pp":
         config.mode = "baseline"
     if name in ("grpo", "gspo", "papo", "kto", "prime", "reinforce_pp", "rloo"):
@@ -187,11 +199,6 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
     if name == "prime":
         common["prm_model"] = copy.deepcopy(model)
     trainer = ONLINE[name](**common, dataset=dataset, reward_fn=reward_fn, generation_config=generation, config=config)
-    if name == "prime":
-        # PRIME unfreezes its PRM. Restore the policy's LoRA-only trainability mask.
-        prm = trainer.algorithm.prm_model
-        for param, policy_param in zip(prm.parameters(), model.parameters(), strict=True):
-            param.requires_grad_(policy_param.requires_grad)
     options = {} if name in ("kto", "reinforce_pp") else dict(inspect_every=args.inspect_every, inspect_samples=1)
     trainer.train(steps=n, batch_size=1, log_interval=max(1, n // 16), **options)
     return math_settings

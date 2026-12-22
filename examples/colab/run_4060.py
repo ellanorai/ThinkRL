@@ -1,4 +1,4 @@
-"""Run the reward-dependent GSM8K jobs on a prepared RTX 4060 machine. No prompts."""
+"""Run the 17 short GSM8K jobs on a prepared RTX 4060 machine. No prompts."""
 
 import csv
 from datetime import datetime
@@ -17,43 +17,16 @@ import run_overnight as runner
 
 
 BRANCH = "fix/trainer-audit-colab"
-# Only the three fixed-pair trainers bypass the GSM8K training grader.
-JOBS = (
-    "dr_grpo",
-    "dapo",
-    "grpo",
-    "gspo",
-    "rloo",
-    "reinforce_pp",
-    "kto",
-    "vapo",
-    "ppo",
-    "reinforce",
-    "copo",
-    "papo",
-    "prime",
-    "star",
-)
-# Latest locally verified historical counts on these 250 questions. Different
-# training protocols and hardware make these descriptive comparisons only.
-PRIOR = {
-    "dr_grpo": 109,
-    "dapo": 102,
-    "grpo": 95,
-    "gspo": 93,
-    "rloo": 92,
-    "reinforce_pp": 86,
-    "kto": 76,
-    "vapo": 94,
-    "ppo": 19,
-    "reinforce": 11,
-    "copo": 6,
-}
+JOBS = ("dr_grpo", *(m for m in runner.METHODS if m != "dr_grpo"))
+PAIRS = {"dpo", "ipo", "orpo"}
+SIZE = 16
 REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
-ROW_HASH = "2605fd31c6b2746570e3cc900a7fe8dab8111732b051218d58c54f4e9bd35d5d"
-PROMPT_HASH = "92dcd7a1bea5a5bfce6deb86bec198034f552239366b6538e986b1bc29745c06"
+ROW_HASH = "d511769c5c8666e76213a5e98251ba7f24e5114c0d340e809eaa9684da19b4c7"
+PROMPT_HASH = "8df0fde0bc45caff1c4f2a282ce76c9258e8808726a95ed117c86e20fc247c9b"
 OPTIONS = [
     *runner.OPTIONS,
+    "--reward-profile",
+    "two-to-one",
     "--model-revision",
     REVISION,
     "--lr",
@@ -63,6 +36,10 @@ OPTIONS = [
     "--lora-alpha",
     "32",
 ]
+
+
+for key in ("--train-size", "--eval-size"):
+    OPTIONS[OPTIONS.index(key) + 1] = str(SIZE)
 
 
 def preflight():
@@ -88,13 +65,13 @@ def preflight():
         return pq.read_table(path).to_pylist()
 
     train, test = split("train"), split("test")
-    rows = select_rows(train, test, 128, 250, 42)
+    rows = select_rows(train, test, SIZE, SIZE, 42)
     tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct", revision=REVISION)
     prompts = [format_prompt(tok, test[i]["question"]) for i in rows["test"]]
     if hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest() != ROW_HASH or (
         hashlib.sha256(json.dumps(prompts).encode()).hexdigest() != PROMPT_HASH
     ):
-        raise RuntimeError("GSM8K rows or prompts differ from the RTX 3050 run.")
+        raise RuntimeError("GSM8K rows or prompts differ from the 16-question manifest.")
 
 
 def compare(folder):
@@ -105,63 +82,66 @@ def compare(folder):
             [
                 "algorithm",
                 "status",
-                "old_correct",
                 "total",
                 "base_correct",
-                "base_change_vs_3050_pp",
                 "base_strict_correct",
                 "new_correct",
-                "change_vs_old_pp",
                 "change_vs_base_pp",
                 "strict_correct",
                 "avg_chars",
                 "format_only_rewards",
                 "optimizer_steps",
+                "reward_rule",
             ]
         )
         for name in JOBS:
-            previous = PRIOR.get(name)
             try:
                 result = json.loads((folder / "jobs" / name / "results.json").read_text(encoding="utf8"))
-                score, train = result[name], result["training"]
+                score, train, hp = result[name], result["training"], result["hyperparams"]
+                paired = name in PAIRS
+                rule = "preference_pairs" if paired else "correct_only_v2" if name == "prime" else "two_to_one"
                 if (
                     result["algorithm"] != name
                     or result["model_revision"] != REVISION
-                    or result["hyperparams"]["reward_rule"] != "correct_only_v2"
-                    or result["hyperparams"]["format_bonus"] != 0
-                    or (name == "copo" and result["hyperparams"]["ranker"] != "training_target")
-                    or (name != "copo" and train["format_only"] != 0)
+                    or hp["reward_rule"] != rule
+                    or hp["format_bonus"] != int(rule == "two_to_one")
+                    or hp["train_size"] != SIZE
+                    or (name == "copo" and hp["ranker"] != "training_target")
+                    or (not paired and name != "copo" and train["format_only"] != 0)
                     or result["prompt_sha256"] != PROMPT_HASH
-                    or result["base"]["total"] != 250
+                    or result["base"]["total"] != SIZE
                     or result["base_source"]["gpu"] != result["gpu"]
-                    or score["total"] != 250
-                    or result["training_sampling"] != dict(temperature=1.0, top_k=0, top_p=1.0, repetition_penalty=1.0)
-                    or not train["weights_changed"]
+                    or score["total"] != SIZE
+                    or (
+                        not paired
+                        and result["training_sampling"]
+                        != dict(temperature=1.0, top_k=0, top_p=1.0, repetition_penalty=1.0)
+                    )
                 ):
-                    raise ValueError("Unmatched settings, rewards, base score or unchanged weights")
-                hits = score["correct"]
-                base = result["base"]["correct"]
+                    raise ValueError("Unmatched settings, rewards or base score")
+                hits, base = score["correct"], result["base"]["correct"]
+                changed = train["weights_changed"] and train["steps"] > 0
+                if not changed:
+                    errors.append(f"{name} no policy update. Check rewards and logs.")
                 table.writerow(
                     [
                         name,
-                        "ok",
-                        previous,
-                        250,
+                        "ok" if changed else "no update",
+                        SIZE,
                         base,
-                        round((base - 86) * 0.4, 1),
                         result["base_strict"]["correct"],
                         hits,
-                        round((hits - previous) * 0.4, 1) if previous is not None else None,
-                        round((hits - base) * 0.4, 1),
+                        round((hits - base) * 100 / SIZE, 2),
                         result["trained_strict"]["correct"],
                         score["avg_chars"],
                         train.get("format_only"),
                         train["steps"],
+                        rule,
                     ]
                 )
             except (OSError, ValueError, KeyError, TypeError) as error:
                 errors.append(f"{name} {error}")
-                table.writerow([name, "check logs", previous, 250])
+                table.writerow([name, "check logs", SIZE])
     if errors:
         (folder / "incomplete.txt").write_text("\n".join(errors), encoding="utf8")
     return bool(errors)

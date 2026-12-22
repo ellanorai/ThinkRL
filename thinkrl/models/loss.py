@@ -529,10 +529,10 @@ class PAPOLoss(nn.Module):
     Perception-Aware Policy Optimization (PAPO) Loss.
 
     Combines Group Relative Policy Optimization (GRPO) loss with:
-    1. Implicit Perception Loss (Bounded KL divergence between original and DETACHED masked policies).
+    1. Implicit Perception Loss (Bounded KL divergence between original and masked policies).
        Note: We MAXIMIZE this KL divergence to encourage visual grounding, but bounded to prevent hallucinations.
     2. Double Entropy Loss (Regularization to prevent policy collapse).
-       Note: We MAXIMIZE entropy (minimize negative entropy) to counter the KL maximization pressure.
+       PAPO penalizes high entropy in both policies.
 
     Reference: https://arxiv.org/abs/2507.06448
     """
@@ -640,36 +640,20 @@ class PAPOLoss(nn.Module):
 
         loss_kl_ref = self.beta * kl_ref
 
-        # 3. Implicit Perception Loss (Corrected & Bounded)
-        # -------------------------------------------------
-        # Objective: MAXIMIZE KL(pi || pi_mask)
-        # Fix 1: Stop-gradient on pi_mask (detach) to prevent mutual divergence escalation
-        # Fix 2: Cap the KL to prevent adversarial behavior/hallucination
-
-        # log_ratio_prcp = log(pi / pi_mask_detached)
-        log_ratio_prcp = torch.clamp(log_probs - log_probs_mask.detach(), -20, 20)
-        ratio_prcp = torch.exp(log_ratio_prcp)
-
-        # Schulman approx for KL: ratio - log_ratio - 1
-        kl_prcp_raw = ratio_prcp - log_ratio_prcp - 1.0
-
-        # Clamp to prevent explosion
-        kl_prcp = torch.clamp(kl_prcp_raw, min=0.0, max=self.kl_prcp_cap)
-
-        # We want to MAXIMIZE this, so we subtract it from the loss
+        # Samples come from the old, unmasked policy. Importance weighting
+        # keeps the sampling distribution in both entropy gradients.
+        log_old = old_log_probs.detach().float()
+        original = log_probs.float()
+        masked = log_probs_mask.float()
+        weight = (original - log_old).clamp(-20, 20).exp()
+        weight_mask = (masked - log_old).clamp(-20, 20).exp()
+        # KL(original || masked), with the zero-mean control variate q/p - 1.
+        diff = (masked - original).clamp(-20, 20)
+        kl_prcp = (weight * (diff.expm1() - diff)).clamp(0, self.kl_prcp_cap)
         loss_prcp = -self.gamma * kl_prcp
-
-        # 4. Double Entropy Loss (Corrected Sign)
-        # ---------------------------------------
-        # Objective: MAXIMIZE Entropy (Prevent collapse)
-        # Fix 3: Maximize entropy H = -log_pi
-        # Loss term: -eta * (H_pi + H_mask)
-
-        entropy = -log_probs
-        entropy_mask = -log_probs_mask  # We also encourage the masked policy to stay entropic
-
-        # Maximizing entropy means Minimizing negative entropy
-        loss_entropy = -self.eta * (entropy + entropy_mask)
+        entropy = -weight * original
+        entropy_mask = -weight_mask * masked
+        loss_entropy = self.eta * (entropy + entropy_mask)
 
         # Combine terms
         # ----------------------
@@ -679,7 +663,8 @@ class PAPOLoss(nn.Module):
         if action_mask is not None:
             mask = action_mask.bool()
             if mask.any():
-                total_loss = total_loss_per_token[mask].mean()
+                totals = total_loss_per_token.masked_fill(~mask, 0).sum(-1)
+                total_loss = (totals / mask.sum(-1).clamp_min(1)).mean()
                 with torch.no_grad():
                     metrics = {
                         "papo_loss": total_loss.detach(),
@@ -917,10 +902,13 @@ class GRPOLoss(nn.Module):
         self,
         clip_eps: float = 0.2,
         beta: float = 0.04,
+        *,
+        per_response: bool = True,
     ):
         super().__init__()
         self.clip_eps = clip_eps
         self.beta = beta
+        self.per_response = per_response
 
     def forward(
         self,
@@ -952,7 +940,12 @@ class GRPOLoss(nn.Module):
         if action_mask is not None:
             mask = action_mask.bool()
             if mask.any():
-                total_loss = loss_per_token[mask].mean()
+                if self.per_response:
+                    # DeepSeekMath averages over actions inside each response.
+                    totals = loss_per_token.masked_fill(~mask, 0).sum(-1)
+                    total_loss = (totals / mask.sum(-1).clamp_min(1)).mean()
+                else:
+                    total_loss = loss_per_token[mask].mean()
                 with torch.no_grad():
                     clip_frac = ((ratio < 1.0 - self.clip_eps) | (ratio > 1.0 + self.clip_eps)).float()[mask].mean()
             else:

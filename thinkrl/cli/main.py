@@ -91,8 +91,7 @@ def _run_training(cfg, resume=None) -> None:
     if name not in TRAINABLE_FROM_CONFIG:
         supported = ", ".join(sorted(TRAINABLE_FROM_CONFIG))
         typer.echo(
-            f"Error: `thinkrl train` cannot drive `{name}` from a config yet. "
-            f"Supported: {supported}.",
+            f"Error: `thinkrl train` cannot drive `{name}` from a config yet. Supported: {supported}.",
             err=True,
         )
         typer.echo(
@@ -455,9 +454,7 @@ if TYPER_AVAILABLE:
             str, Option("--source", "-s", help="Dataset source: 'hf' (HuggingFace), 'local', 'json', 'csv'")
         ] = "hf",
         dataset_split: Annotated[str, Option("--dataset-split", help="Dataset split to load")] = "train",
-        dataset_config: Annotated[
-            str | None, Option("--dataset-config", help="Dataset config name")
-        ] = None,
+        dataset_config: Annotated[str | None, Option("--dataset-config", help="Dataset config name")] = None,
         max_samples: Annotated[
             int | None, Option("--max-samples", help="Maximum number of samples to load from dataset")
         ] = None,
@@ -648,7 +645,9 @@ if TYPER_AVAILABLE:
         model: Annotated[str, Option("--model", "-m", help="Base model name or path")],
         dataset: Annotated[str, Option("--dataset", "-d", help="Preference dataset name or path")],
         prompt_column: Annotated[str, Option("--prompt-column", "-pc", help="Column name for prompts")] = "prompt",
-        chosen_column: Annotated[str, Option("--chosen-column", help="Column name for the preferred response")] = "chosen",
+        chosen_column: Annotated[
+            str, Option("--chosen-column", help="Column name for the preferred response")
+        ] = "chosen",
         rejected_column: Annotated[
             str, Option("--rejected-column", help="Column name for the dispreferred response")
         ] = "rejected",
@@ -772,7 +771,9 @@ if TYPER_AVAILABLE:
         mode: Annotated[str, Option("--mode", help="Mode: 'general' (k=1) or 'baseline' (k>1)")] = "baseline",
         group_size: Annotated[int, Option("--group-size", "-g", help="Group size (for baseline mode)")] = 4,
         entropy_coeff: Annotated[float, Option("--entropy-coeff", help="Entropy coefficient")] = 0.01,
-        kl_loss_coeff: Annotated[float, Option("--kl-coeff", help="KL loss coefficient (for baseline mode)")] = 0.1,
+        kl_loss_coeff: Annotated[
+            float, Option("--kl-coeff", help="KL coefficient for general or baseline mode")
+        ] = 0.1,
         num_train_epochs: Annotated[
             int, Option("--num-train-epochs", "--epochs", help="Number of training epochs")
         ] = 1,
@@ -810,6 +811,7 @@ if TYPER_AVAILABLE:
         max_samples: Annotated[
             int | None, Option("--max-samples", help="Maximum number of samples to load from dataset")
         ] = None,
+        max_new_tokens: Annotated[int, Option("--max-new-tokens", min=1)] = 256,
         target_column: Annotated[str, Option("--target-column", help="Column name for target answers")] = "answer",
         dry_run: Annotated[bool, Option("--dry-run", help="Initialize and validate, but do not train")] = False,
     ):
@@ -854,8 +856,6 @@ if TYPER_AVAILABLE:
             typer.echo("Note: Both BF16 and FP16 requested. Prioritizing FP16 (BF16 disabled).")
 
         # Custom imports inside command to avoid circular deps / startup costs
-        import importlib.util
-        import sys
 
         import torch
         from transformers import AutoTokenizer
@@ -924,25 +924,13 @@ if TYPER_AVAILABLE:
 
         # 3. Load Reward Function
         if reward_fn:
-            if ":" in reward_fn:
-                module_path, func_name = reward_fn.split(":")
-            else:
-                module_path, func_name = reward_fn, "reward_fn"
+            from thinkrl.cli.reward_callback import load_reward_callback
 
-            try:
-                spec = importlib.util.spec_from_file_location("reward_module", module_path)
-                reward_module = importlib.util.module_from_spec(spec)
-                sys.modules["reward_module"] = reward_module
-                spec.loader.exec_module(reward_module)
-                reward_func_callable = getattr(reward_module, func_name)
-                typer.echo(f"Loaded reward function '{func_name}' from {module_path}")
-            except Exception as e:
-                typer.echo(f"Error loading reward function: {e}")
-                raise typer.Exit(1) from e
+            reward_func_callable = load_reward_callback(reward_fn)
         else:
             typer.echo("Warning: No reward function provided. Using dummy len-based reward.")
 
-            def reward_func_callable(prompts, completions):
+            def reward_func_callable(prompts, completions, **kwargs):
                 return torch.tensor([float(len(c)) for c in completions])
 
         # 4. Config & Trainer
@@ -979,17 +967,18 @@ if TYPER_AVAILABLE:
                 mode=mode,
                 group_size=group_size,
                 entropy_coeff=entropy_coeff,
+                beta=kl_loss_coeff,
                 kl_loss_coeff=kl_loss_coeff,
-                n_epochs=num_train_epochs,
+                n_epochs=1,
                 deepspeed=deepspeed,
                 gradient_accumulation_steps=grad_accum,
             ),
-            n_epochs=num_train_epochs,
             output_dir=output_dir,
             vllm_group_port=vllm_group_port,
             use_vllm=use_vllm,
         )
 
+        trainer.generation_config.max_new_tokens = max_new_tokens
         if dry_run:
             typer.echo("Dry run: exiting before training.")
             raise typer.Exit(0)
@@ -1001,6 +990,8 @@ if TYPER_AVAILABLE:
         dataset_len = int(len(train_dataset))
         steps_per_epoch = dataset_len // per_device_train_batch_size
         total_steps = steps_per_epoch * num_train_epochs
+        if total_steps < 1:
+            raise typer.BadParameter("Need at least one complete batch and one epoch")
         trainer.train(steps=total_steps, batch_size=per_device_train_batch_size)
 
         # Finish W&B run

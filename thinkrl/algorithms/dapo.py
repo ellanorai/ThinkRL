@@ -67,6 +67,8 @@ class DAPOConfig:
     entropy_coeff: float = 0.0
 
     def __post_init__(self):
+        if self.beta != 0:
+            raise ValueError("DAPO has no reference KL term. Set beta=0.")
         assert self.epsilon_low > 0, "epsilon_low must be positive"
         assert self.epsilon_high >= self.epsilon_low, "epsilon_high >= epsilon_low"
         assert self.group_size >= 2, "group_size must be >= 2 for variance computation"

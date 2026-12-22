@@ -106,7 +106,9 @@ def run_queue(folder, methods, env, *, options=OPTIONS):
         encoding="utf8",
     )
     # Initial estimates use the laptop's measured generation and evaluation times.
-    estimates = {True: [600], False: [128 * 14 + 530]}
+    train_count = int(options[options.index("--train-size") + 1])
+    evaluation = int(options[options.index("--eval-size") + 1]) * 530 / 250
+    estimates = {True: [70 * train_count / 128 + evaluation], False: [train_count * 14 + evaluation]}
     failed = []
     with (
         (folder / "progress.log").open("w", encoding="utf8", buffering=1) as log,

@@ -25,6 +25,10 @@ class ScriptArguments:
     ref_model_name_or_path: str = field(metadata={"help": "Path to reference model. Required for REINFORCE++."})
     dataset_name: str = field(metadata={"help": "Path to dataset"})
     output_dir: str = field(default="output/reinforce_pp", metadata={"help": "Output directory"})
+    max_new_tokens: int = 256
+    prompt_column: str = "prompt"
+    target_column: str = "answer"
+    reward_file: str = ""
     learning_rate: float = field(default=1e-6, metadata={"help": "Learning rate"})
     batch_size: int = field(default=4, metadata={"help": "Per-device batch size"})
     max_steps: int = field(default=100, metadata={"help": "Maximum training steps"})
@@ -69,32 +73,17 @@ def main():
         tokenizer.pad_token = tokenizer.eos_token
 
     # 2. Implemented Custom Reward Function
-    # Here we define a simple reward function: Length reward (longer is better, up to a point)
-    # In practice, this would be a verifier or a learned reward model.
-    def reward_fn(prompts, completions):
-        """
-        Reward function.
-        Args:
-            prompts: List of prompt strings.
-            completions: List of completion strings.
-        Returns:
-            torch.Tensor: Rewards of shape [B]
-        """
-        rewards = []
-        for c in completions:
-            # Dummy reward: length of response
-            # Normalized to be somewhat standard normal-ish
-            r = len(c) / 100.0
-            rewards.append(r)
-        return torch.tensor(rewards)
+    from thinkrl.cli.reward_callback import exact_answer_reward, load_reward_callback
 
-    # 3. Load Dataset
+    reward_fn = load_reward_callback(script_args.reward_file) if script_args.reward_file else exact_answer_reward
+
     logger.info(f"Loading dataset: {script_args.dataset_name}")
     dataset = RLHFDataset(
         dataset_name_or_path=script_args.dataset_name,
         tokenizer=tokenizer,
-        prompt_column="prompt",  # Adjust based on your dataset
+        prompt_column=script_args.prompt_column,  # Adjust based on your dataset
         max_length=512,
+        target_column=script_args.target_column,
     )
 
     # 4. Config
@@ -103,6 +92,7 @@ def main():
         batch_size=script_args.batch_size,
         mode=script_args.mode,
         group_size=script_args.group_size,
+        beta=script_args.kl_coeff,
         kl_loss_coeff=script_args.kl_coeff,
         entropy_coeff=script_args.entropy_coeff,
     )
@@ -121,6 +111,7 @@ def main():
 
     # 6. Start Training
     logger.info("Starting training loop...")
+    trainer.generation_config.max_new_tokens = script_args.max_new_tokens
     trainer.train(steps=script_args.max_steps, batch_size=script_args.batch_size)
 
     logger.info("Training complete.")

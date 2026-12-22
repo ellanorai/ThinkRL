@@ -105,12 +105,16 @@ def prime(
         model, model_type="actor", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False
     )
     ref_model_inst = (
-        get_model(ref_model, model_type="ref", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False)
+        get_model(
+            ref_model, model_type="ref", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False
+        )
         if ref_model
         else None
     )
     prm_model_inst = (
-        get_model(prm_model, model_type="ref", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False)
+        get_model(
+            prm_model, model_type="actor", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False
+        )
         if prm_model
         else None
     )
@@ -162,6 +166,7 @@ def prime(
             max_new_tokens=max_new_tokens,
             do_sample=True,
             temperature=1.0,
+            top_k=0,
             pad_token_id=tokenizer.pad_token_id,
             eos_token_id=tokenizer.eos_token_id,
             num_return_sequences=num_generations_per_prompt,

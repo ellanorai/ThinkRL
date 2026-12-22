@@ -77,6 +77,7 @@ def check(name, base, tokenizer, group_size=4):
         group_size=group_size,
         max_new_tokens=4,
         inspect_every=0,
+        controlled_rewards=True,
     )
     generation = GenerationConfig(
         max_new_tokens=4,

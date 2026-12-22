@@ -24,6 +24,10 @@ class ScriptArguments:
     )
     dataset_name: str = field(metadata={"help": "Path to dataset (e.g., 'gsm8k')"})
     output_dir: str = field(default="output/star", metadata={"help": "Output directory"})
+    max_new_tokens: int = 256
+    prompt_column: str = "prompt"
+    target_column: str = "answer"
+    reward_file: str = ""
     learning_rate: float = field(default=1e-6, metadata={"help": "Learning rate"})
     max_iterations: int = field(default=40, metadata={"help": "Number of STaR iterations"})
     base_steps: int = field(default=40, metadata={"help": "Base training steps in loop 0"})
@@ -49,26 +53,16 @@ def main():
         tokenizer.pad_token = tokenizer.eos_token
 
     # Custom Reward Function
-    def reward_fn(prompts, completions, targets=None, **kwargs):
-        """
-        Dummy reward function (Simple substring match).
-        """
-        if not targets:
-            return torch.zeros(len(completions))
-        rewards = []
-        for c, t in zip(completions, targets):
-            # Check if target answer is in completion
-            r = 1.0 if t.strip() in c else 0.0
-            rewards.append(r)
-        return torch.tensor(rewards)
+    from thinkrl.cli.reward_callback import exact_answer_reward, load_reward_callback
 
-    # 3. Load Dataset
+    reward_fn = load_reward_callback(script_args.reward_file) if script_args.reward_file else exact_answer_reward
+
     logger.info(f"Loading dataset: {script_args.dataset_name}")
     dataset = RLHFDataset(
         dataset_name_or_path=script_args.dataset_name,
         tokenizer=tokenizer,
-        prompt_column="prompt",
-        target_column="answer",
+        prompt_column=script_args.prompt_column,
+        target_column=script_args.target_column,
         max_length=512,
     )
 
@@ -92,6 +86,7 @@ def main():
 
     # 6. Start Training
     logger.info("Starting STaR loop...")
+    trainer.generation_config.max_new_tokens = script_args.max_new_tokens
     trainer.train()
 
     logger.info("Training complete.")

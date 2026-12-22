@@ -49,6 +49,8 @@ def test_ppo_historical_shortcut_and_terminal_credit(tasks, monkeypatch):
 
 def test_copo_rank_is_order_independent_and_uses_only_training_targets(tasks):
     score = tasks.gsm8k_scorer([dict(prompt_text="p", target="42")], "<eos>", True)
+    rank = tasks.gsm8k_scorer([dict(prompt_text="p", target="42")], "<eos>", False, bonus=1)
+    assert [rank("p", answer) for answer in ("#### 42<eos>", "42", "#### 41")] == [2, 1, 0]
     candidates = ["#### 41<eos>", "#### 42<eos>", "#### 43", "42"]
     assert [score("p", text) for text in candidates] == [0, 1, 0, 0]
     assert [score("p", text) for text in reversed(candidates)] == [0, 0, 1, 0]

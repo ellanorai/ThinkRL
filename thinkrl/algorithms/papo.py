@@ -135,7 +135,7 @@ class PAPOAlgorithm(GRPOAlgorithm):
         log_probs = self.get_log_probs(outputs, labels)
 
         # 3. Forward pass policy model on MASKED inputs (for Perception Loss)
-        # We need gradients here for the entropy maximization part of PAPO
+        # We need gradients here for the double entropy penalty
         outputs_mask = self.policy_model(input_ids=masked_input_ids, attention_mask=masked_attention_mask)
         log_probs_mask = self.get_log_probs(outputs_mask, labels)
 
@@ -148,7 +148,7 @@ class PAPOAlgorithm(GRPOAlgorithm):
                 ref_log_probs = self.get_log_probs(ref_outputs, labels)
 
         # 5. Token Mask (completion tokens only)
-        token_mask = (labels != -100).float()
+        token_mask = self.completion_mask(labels, attention_mask).float()
 
         # 6. Compute PAPO Loss
         # Update loss parameters in case they were changed (e.g. annealing)

@@ -1,4 +1,3 @@
-import importlib.util
 import os
 from pathlib import Path
 import sys
@@ -53,6 +52,7 @@ def star(
     reward_fn: Annotated[
         str | None, Option("--reward-fn", help="Path to reward function (module.py:func_name)")
     ] = None,
+    max_new_tokens: Annotated[int, Option("--max-new-tokens", min=1)] = 256,
     target_column: Annotated[str, Option("--target-column", help="Column name for target answers")] = "answer",
     chat_template: Annotated[
         bool,
@@ -125,29 +125,13 @@ def star(
     )
 
     if reward_fn:
-        if ":" in reward_fn:
-            module_path, func_name = reward_fn.split(":")
-        else:
-            module_path, func_name = reward_fn, "reward_fn"
+        from thinkrl.cli.reward_callback import load_reward_callback
 
-        try:
-            spec = importlib.util.spec_from_file_location("reward_module", module_path)
-            reward_module = importlib.util.module_from_spec(spec)
-            sys.modules["reward_module"] = reward_module
-            spec.loader.exec_module(reward_module)
-            reward_func_callable = getattr(reward_module, func_name)
-            typer.echo(f"Loaded reward function '{func_name}' from {module_path}")
-        except Exception as e:
-            typer.echo(f"Error loading reward function: {e}")
-            raise typer.Exit(1) from e
+        reward_func_callable = load_reward_callback(reward_fn)
     else:
-        typer.echo("Warning: No reward function provided. Using dummy equality-based reward.")
+        from thinkrl.cli.reward_callback import exact_answer_reward
 
-        def reward_func_callable(prompts, completions, targets=None, **kwargs):
-            if not targets:
-                return torch.zeros(len(completions))
-            # Rough equality check
-            return torch.tensor([1.0 if t.strip() in c else 0.0 for c, t in zip(completions, targets)])
+        reward_func_callable = exact_answer_reward
 
     config = STaRConfig(
         learning_rate=learning_rate,
@@ -165,6 +149,7 @@ def star(
         config=config,
     )
 
+    trainer.generation_config.max_new_tokens = max_new_tokens
     if dry_run:
         typer.echo("Dry run: exiting before training.")
         raise typer.Exit(0)

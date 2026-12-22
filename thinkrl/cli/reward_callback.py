@@ -6,11 +6,29 @@ import runpy
 import torch
 
 
-def load_reward_callback(path: Path, *, binary: bool = False):
+def exact_answer_reward(prompts, completions, targets=None, **kwargs):
+    """Match a complete answer or its final GSM8K answer field."""
+    if targets is None or len(targets) != len(completions):
+        raise ValueError("Supply a nonempty target per completion or use --reward-fn")
+
+    def final(value):
+        return str(value).rsplit("####", 1)[-1].strip()
+
+    if any(t is None or not final(t) for t in targets):
+        raise ValueError("Missing target. Check --target-column or supply --reward-fn")
+    return torch.tensor([final(c) == final(t) for c, t in zip(completions, targets, strict=True)], dtype=torch.float32)
+
+
+def load_reward_callback(path: Path | str, *, binary: bool = False):
     """Use the same reward_fn(prompts, completions, **kwargs) convention as GRPO."""
-    callback = runpy.run_path(str(path)).get("reward_fn")
+    # Only a suffix after a Python filename denotes a function. Preserve Windows drives.
+    filename, _, suffix = str(path).rpartition(":")
+    func = "reward_fn"
+    if filename.endswith(".py"):
+        path, func = filename, suffix
+    callback = runpy.run_path(str(path)).get(func)
     if not callable(callback):
-        raise ValueError(f"{path} must define a callable reward_fn")
+        raise ValueError(f"{path} must define a callable {func}")
 
     def score(prompts, completions, **kwargs):
         with torch.no_grad():

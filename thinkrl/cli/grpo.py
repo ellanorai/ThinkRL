@@ -1,4 +1,3 @@
-import importlib.util
 import os
 from pathlib import Path
 import sys
@@ -89,6 +88,7 @@ def grpo(
     max_samples: Annotated[
         int | None, Option("--max-samples", help="Maximum number of samples to load from dataset")
     ] = None,
+    max_new_tokens: Annotated[int, Option("--max-new-tokens", min=1)] = 256,
     target_column: Annotated[str, Option("--target-column", help="Column name for target answers")] = "answer",
     system_prompt: Annotated[
         str | None, Option("--system-prompt", help="System prompt to prepend to each input")
@@ -252,21 +252,9 @@ def grpo(
         reward_func_callable = RemoteRewardScorer(remote_urls=remote_rm_url)
         typer.echo(f"Scoring with remote reward model at {remote_rm_url}")
     elif reward_fn:
-        if ":" in reward_fn:
-            module_path, func_name = reward_fn.split(":")
-        else:
-            module_path, func_name = reward_fn, "reward_fn"
+        from thinkrl.cli.reward_callback import load_reward_callback
 
-        try:
-            spec = importlib.util.spec_from_file_location("reward_module", module_path)
-            reward_module = importlib.util.module_from_spec(spec)
-            sys.modules["reward_module"] = reward_module
-            spec.loader.exec_module(reward_module)
-            reward_func_callable = getattr(reward_module, func_name)
-            typer.echo(f"Loaded reward function '{func_name}' from {module_path}")
-        except Exception as e:
-            typer.echo(f"Error loading reward function: {e}")
-            raise typer.Exit(1) from e
+        reward_func_callable = load_reward_callback(reward_fn)
     else:
         typer.echo("Warning: No reward function provided. Using dummy len-based reward.")
 
@@ -327,7 +315,7 @@ def grpo(
             learning_rate=learning_rate,
             group_size=group_size,
             beta=kl_coeff,
-            n_epochs=num_train_epochs,
+            n_epochs=1,
         ),
         use_vllm=(str(use_vllm).lower() == "true"),
         vllm_group_port=vllm_group_port,
@@ -335,6 +323,7 @@ def grpo(
         vllm_sync_world_size=vllm_sync_world_size,
     )
 
+    trainer.generation_config.max_new_tokens = max_new_tokens
     if dry_run:
         typer.echo("Dry run: exiting before training.")
         raise typer.Exit(0)
