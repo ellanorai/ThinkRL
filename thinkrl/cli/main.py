@@ -5,7 +5,7 @@ ThinkRL CLI Main
 Command-line interface for ThinkRL RLHF training.
 
 Commands:
-    train     - Run RLHF training with config file
+    train     - Run GRPO from a config file with a placeholder length reward
     sft       - Supervised Fine-Tuning (like trl sft)
     dpo       - Direct Preference Optimization
     ppo       - Proximal Policy Optimization
@@ -94,11 +94,10 @@ def _run_training(cfg, resume=None) -> None:
             f"Error: `thinkrl train` cannot drive `{name}` from a config yet. Supported: {supported}.",
             err=True,
         )
-        typer.echo(
-            "       Use the dedicated CLI if one exists (`thinkrl grpo`, `thinkrl star`), "
-            "or see https://github.com/ellanorai/ThinkRL/issues/118",
-            err=True,
-        )
+        command = name.replace("_", "-")
+        commands = {c.name or c.callback.__name__.replace("_", "-") for c in app.registered_commands}
+        hint = f"thinkrl {command} --help" if command in commands else "thinkrl --help"
+        typer.echo(f"Run `{hint}` to see the available training options.", err=True)
         raise typer.Exit(code=1)
 
     import torch
@@ -226,11 +225,11 @@ if TYPER_AVAILABLE:
         dry_run: Annotated[bool, Option("--dry-run", help="Validate config without running")] = False,
     ):
         """
-        Run RLHF training with the specified configuration.
+        Run GRPO with a placeholder length reward. Use the dedicated
+        `thinkrl <algo>` commands for task training. Run `thinkrl --help` to list them.
 
         Example:
-            thinkrl train --config configs/ppo.yaml
-            thinkrl train -c configs/ppo.yaml -o algorithm.learning_rate=1e-5
+            thinkrl train --config configs/algos/grpo_config.yaml --dry-run
         """
         from thinkrl.config import load_config, merge_configs
 

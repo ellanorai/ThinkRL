@@ -181,6 +181,19 @@ pip install -e .
 pip install -e .[all]
 ```
 
+### Choose a training command
+
+Use `thinkrl <algo> --help` to check the model, data columns and feedback a command requires.
+For example, run `thinkrl dr-grpo --help`. The 17 command names are
+
+- `copo`, `dapo`, `dpo`, `dr-grpo`, `grpo`, `gspo`, `ipo`, `kto`, `orpo`
+- `papo`, `ppo`, `prime`, `reinforce`, `reinforce-pp`, `rloo`, `star`, `vapo`
+
+The YAML command `thinkrl train --config` currently runs only GRPO with a placeholder
+length reward. Use `thinkrl grpo --reward-fn` with a trusted reward file for task training.
+DPO, IPO and ORPO need preference pairs. PRIME needs binary outcomes.
+COPO needs a trained reward model. Check each command before you reuse a dataset.
+
 ### Typical Workflow
 
 **1. Supervised Fine-Tuning (SFT)**
@@ -219,10 +232,18 @@ See `examples/` for runnable scripts. These four run on CPU with a small model:
 - [Evaluating a policy](./examples/basic/evaluate_model.py)
 - [Supervised fine-tuning](./examples/sft/train_sft_small.py)
 
-And these need a GPU:
+These reasoning scripts also work on CPU with a small model.
+Use `--prompt_column` and `--target_column` to select fields. Set `--reward_file`
+to a trusted Python file that defines `reward_fn` for your task.
+
+- [KTO](./examples/reasoning/train_kto.py)
 - [GRPO on a reasoning dataset](./examples/reasoning/train_grpo.py)
 - [REINFORCE++](./examples/reasoning/train_reinforce_pp.py)
 - [STaR](./examples/reasoning/train_star.py)
+
+The files `chain_of_thought.py`, `multi_step_reasoning.py` and `tree_of_thought.py`
+in `examples/reasoning/` are empty placeholders. They do not train a model.
+
 - [Custom reward functions](./examples/example_universal_reward.py)
 
 DPO, PRM and multimodal PAPO examples are not written yet.
@@ -234,7 +255,7 @@ DPO, PRM and multimodal PAPO examples are not written yet.
 
 ### Implemented components
 - **Algorithm implementations**: PPO, GRPO, DPO, IPO, VAPO, DAPO, COPO, REINFORCE++
-  (implemented and unit tested; see Training Loops below for which have a working CLI)
+  (see [training commands](#choose-a-training-command) for the full list)
 - **Models**: Actor, Critic, Reward Model, Process Reward Model (PRM)
 - **Loss Functions**: Comprehensive loss module with 15+ implementations
 - **Distributed Training**: DeepSpeed integration (ZeRO-2/3), distributed utilities

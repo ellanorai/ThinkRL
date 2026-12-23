@@ -71,7 +71,7 @@ def test_unsupported_algorithm_fails_by_name(tmp_path):
 
     assert result.exit_code != 0
     combined = result.stdout + (result.stderr or "")
-    assert "dpo" in combined
+    assert "thinkrl dpo --help" in combined
     assert "grpo" in combined, "the error should name what is supported"
 
 
@@ -94,9 +94,7 @@ def test_dry_run_still_validates_without_training(tmp_path):
 
 
 def test_resume_is_rejected_rather_than_silently_ignored(tmp_path):
-    result = runner.invoke(
-        app, ["train", "--config", _write(tmp_path, _config_dict()), "--resume", str(tmp_path)]
-    )
+    result = runner.invoke(app, ["train", "--config", _write(tmp_path, _config_dict()), "--resume", str(tmp_path)])
 
     assert result.exit_code != 0
     assert "resume" in (result.stdout + (result.stderr or "")).lower()
