@@ -7,12 +7,21 @@ import pytest
 
 
 @pytest.mark.parametrize("broken", [False, True])
-def test_handoff_offline(tmp_path, monkeypatch, broken):
+@pytest.mark.parametrize("benchmark", [False, True])
+def test_handoff_offline(tmp_path, monkeypatch, broken, benchmark):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples/colab"))
+    from dataclasses import replace
+    import hashlib
+
     import run_4060 as job
+
+    profile = job.BENCHMARK if benchmark else job.CHECK
+    rows = {"train": list(range(profile.train)), "test": list(range(profile.test))}
+    profile = replace(profile, rows=hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest())
 
     def simulated_checks(command, **kwargs):
         if "--preflight" in command:
+            assert ("--benchmark" in command) == benchmark
             return
         assert command[command.index("--methods") + 1 :] == list(job.JOBS)
         results = {name: {"weight_delta": 0.001} for name in job.JOBS}
@@ -34,18 +43,25 @@ def option(name):
     return sys.argv[sys.argv.index(name)+1]
 name=option("--algorithm")
 assert option("--model-revision")=={job.REVISION!r}
-assert [option(k) for k in ("--train-size","--eval-size","--group-size","--scoring")]==["16","16","2","legacy"]
+assert [option(k) for k in ("--train-size","--eval-size","--group-size","--scoring")]==["{profile.train}","{profile.test}","2","legacy"]
+assert ("--fresh-test" in sys.argv)=={benchmark}
+if {benchmark}: assert option("--eval-max-new-tokens")=="384"
 assert option("--reward-profile")=="two-to-one"
 rule = "preference_pairs" if name in ("dpo","ipo","orpo") else "correct_only_v2" if name=="prime" else "two_to_one"
 if {broken} and name=="gspo":
     raise RuntimeError("mock training failure")
 folder=Path(option("--output"))
 folder.mkdir()
-report={{"algorithm":name,"hyperparams":dict(train_size=16,reward_rule=rule, format_bonus=int(rule=="two_to_one"), ranker="training_target"),"model_revision":{job.REVISION!r},"prompt_sha256":{job.PROMPT_HASH!r},
+report={{"algorithm":name,"hyperparams":dict(train_size={profile.train},max_new_tokens=256,eval_max_new_tokens=384,reward_rule=rule, format_bonus=int(rule=="two_to_one"), ranker="training_target"),"model_revision":{job.REVISION!r},"prompt_sha256":{profile.prompts!r},
 "training_sampling":dict(temperature=1.,top_k=0,top_p=1.,repetition_penalty=1.),
 "base":{{"correct":5,"total":16}},"base_strict":{{"correct":10}},"base_source":{{"gpu":"4060"}},"gpu":"4060",name:{{"correct":7,"total":16,"avg_chars":410}},
 "trained_strict":{{"correct":4}},"delta_percentage_points":{{"accuracy":5.6}},
 "training":{{"steps":1,"peak_allocated_mib":50,"weights_changed":True,"format_only":0}}}}
+report["rows"]={rows!r}
+report["scoring"]="legacy"
+for key in ("base","base_strict","trained_strict",name):
+    report[key]["total"]={profile.test}
+    report[key]["correct_rows"]=list(range(report[key]["correct"]))
 if name in ("dpo","ipo","orpo"):
     del report["training_sampling"]
 if {broken} and name=="prime":
@@ -54,7 +70,7 @@ if name=="copo":
     del report["training"]["format_only"]
 (folder/"results.json").write_text(json.dumps(report))
 """)
-    assert job.main() == int(broken)
+    assert job.main(profile) == int(broken)
     (archive,) = (tmp_path / "outputs").glob("*.zip")
     with ZipFile(archive) as zipfile:
         rows = list(csv.DictReader(zipfile.read("comparison.csv").decode().splitlines()))
@@ -62,7 +78,11 @@ if name=="copo":
         assert len(rows) == 17
         assert job.JOBS[0] == "dr_grpo"
         assert set(job.JOBS) == set(job.runner.METHODS)
-        assert rows[0]["change_vs_base_pp"] == "12.5"
+        assert rows[0]["change_vs_base_pp"] == ("1.56" if benchmark else "12.5")
+        if benchmark:
+            assert rows[0]["wins"] == "2" and rows[0]["losses"] == "0"
+            assert float(rows[0]["paired_p"]) == 0.5
+            assert float(rows[0]["bonferroni_p"]) == 1.0
         by_name = {row["algorithm"]: row for row in rows}
         assert by_name["copo"]["status"] == "ok"
         assert by_name["copo"]["format_only_rewards"] == ""
@@ -90,3 +110,37 @@ def test_only_launch_from_reviewed_branch(monkeypatch):
             job.require_branch()
     monkeypatch.setattr(job.subprocess, "check_output", lambda *a, **kw: "fix/trainer-audit-colab")
     job.require_branch()
+
+
+def test_benchmark_is_disjoint_and_reproducible(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples/colab"))
+    from benchmark_gsm8k_lora import norm_key, select_rows
+
+    data = [{"question": f"Q {i}"} for i in range(1400)]
+    data.extend([{"question": "q 1!"}, {"question": "Q 500?"}])
+    train = [{"question": f"T {i}"} for i in range(600)] + data[:40]
+    original = select_rows(train, data, 128, 250, 42)
+    fresh = select_rows(train, data, 64, 128, 42, fresh_test=True)
+    assert fresh == select_rows(train, data, 64, 128, 42, fresh_test=True)
+    assert fresh["train"] == original["train"][:64]
+
+    def keys(rows):
+        return {norm_key(data[i]["question"]) for i in rows["test"]}
+
+    assert len(keys(fresh)) == 128
+    assert not keys(fresh) & keys(original)
+    assert max(fresh["train"]) < 600
+
+
+def test_paired_gains_use_question_ids(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples/colab"))
+    from run_4060 import paired_changes
+
+    def score(rows):
+        return dict(correct=len(rows), correct_rows=rows)
+
+    assert paired_changes(score([0, 1]), score([1, 2]), range(3)) == (1, 1, 1)
+    assert paired_changes(score([]), score([]), range(3)) == (0, 0, 1)
+    assert paired_changes(score([]), score(range(10)), range(10)) == (10, 0, 2 / 1024)
+    with pytest.raises(ValueError):
+        paired_changes(score([5]), score([1]), range(3))

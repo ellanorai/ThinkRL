@@ -99,7 +99,7 @@ def format_prompt(tokenizer, question):
     return f"{SYSTEM_PROMPT}\n\n{user_msg}\n\nSolution:"
 
 
-def select_rows(train, test, train_size, eval_size, seed):
+def select_rows(train, test, train_size, eval_size, seed, *, fresh_test=False):
     held = {norm_key(r["question"]) for r in test}
     pool = {}
     for i, r in enumerate(train):
@@ -112,7 +112,17 @@ def select_rows(train, test, train_size, eval_size, seed):
     selected = standard_train[:train_size]
     if train_size > len(selected):
         selected = random.Random(seed).sample(eligible, min(train_size, len(eligible)))
-    held_out = rng.sample(range(len(test)), min(max(250, eval_size), len(test)))
+    held_out = rng.sample(range(len(test)), min(250 if fresh_test else max(250, eval_size), len(test)))
+    if fresh_test:
+        # Preserve the old draw exactly. Sampling 250 + eval_size in one call
+        # can change the first 250 indices in Python's random.sample.
+        seen = {norm_key(test[i]["question"]) for i in held_out}
+        candidates = {}
+        for index, row in enumerate(test):
+            key = norm_key(row["question"])
+            if key not in seen:
+                candidates.setdefault(key, index)
+        held_out = rng.sample(list(candidates.values()), eval_size)
     return {
         "train": selected,
         "test": sorted(held_out[:eval_size]),
@@ -156,6 +166,10 @@ def main():
     parser.add_argument("--model", type=str, default="Qwen/Qwen2.5-0.5B-Instruct")
     parser.add_argument("--model-revision", default="main")
     parser.add_argument("--train-size", type=int, default=512)
+    parser.add_argument(
+        "--fresh-test", action="store_true", help="Exclude the original 250 test questions for this seed"
+    )
+    parser.add_argument("--eval-max-new-tokens", type=int, help="Evaluation only. Defaults to --max-new-tokens")
     parser.add_argument("--eval-size", type=int, default=250)
     parser.add_argument("--group-size", type=int, default=4)
     parser.add_argument("--max-new-tokens", type=int, default=256)
@@ -180,6 +194,9 @@ def main():
         help="2 for formatted correct, 1 for other correct, 0 for wrong. Preserve binary PRIME and fixed pairs.",
     )
     args = parser.parse_args()
+    eval_limit = args.max_new_tokens if args.eval_max_new_tokens is None else args.eval_max_new_tokens
+    if eval_limit < 1:
+        parser.error("--eval-max-new-tokens must be positive")
     if (
         min(args.train_size, args.eval_size, args.max_new_tokens, args.eval_batch_size, args.lora_r, args.lr) <= 0
         or args.group_size < 2
@@ -224,7 +241,7 @@ def main():
 
     print("Loading GSM8K training and test data...", flush=True)
     train_all, test_all = read_split("train"), read_split("test")
-    rows = select_rows(train_all, test_all, args.train_size, args.eval_size, args.seed)
+    rows = select_rows(train_all, test_all, args.train_size, args.eval_size, args.seed, fresh_test=args.fresh_test)
     print(
         f"Selected {len(rows['train'])} train, {len(rows['test'])} test (excluded {rows['excluded_overlap_keys']} overlapping keys)",
         flush=True,
@@ -252,7 +269,7 @@ def main():
                     p,
                     {
                         "until": [tok.eos_token] if tok.eos_token else [],
-                        "max_gen_toks": args.max_new_tokens,
+                        "max_gen_toks": eval_limit,
                         "do_sample": False,
                         "temperature": 0.0,
                     },
@@ -293,7 +310,7 @@ def main():
         "versions": {p: version(p) for p in ("lm_eval", "torch", "transformers", "peft", "datasets")},
         "grader_version": GRADER_VERSION,
         "eos_token": tok.eos_token,
-        "protocol": f"lm_eval HFLM generate_until, greedy CoT, max_new_tokens={args.max_new_tokens}",
+        "protocol": f"lm_eval HFLM generate_until, greedy CoT, max_new_tokens={eval_limit}",
         "prompt_sha256": prompt_sha,
         "rows": rows,
         "hyperparams": {
@@ -305,6 +322,7 @@ def main():
             else "preference_pairs",
             "train_size": len(rows["train"]),
             "eval_size": len(rows["test"]),
+            "eval_max_new_tokens": eval_limit,
             "group_size": args.group_size,
             "max_new_tokens": args.max_new_tokens,
             "learning_rate": args.lr,

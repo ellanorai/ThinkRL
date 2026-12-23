@@ -108,7 +108,17 @@ def run_queue(folder, methods, env, *, options=OPTIONS):
     # Initial estimates use the laptop's measured generation and evaluation times.
     train_count = int(options[options.index("--train-size") + 1])
     evaluation = int(options[options.index("--eval-size") + 1]) * 530 / 250
-    estimates = {True: [70 * train_count / 128 + evaluation], False: [train_count * 14 + evaluation]}
+    seconds_per_prompt = 14
+    if "--eval-max-new-tokens" in options:
+        # Seed the estimate from the prior 128/250 laptop runs, then use measured job times.
+        evaluation = (
+            int(options[options.index("--eval-size") + 1])
+            * 4
+            * int(options[options.index("--eval-max-new-tokens") + 1])
+            / 256
+        )
+        seconds_per_prompt = 30
+    estimates = {True: [70 * train_count / 128 + evaluation], False: [train_count * seconds_per_prompt + evaluation]}
     failed = []
     with (
         (folder / "progress.log").open("w", encoding="utf8", buffering=1) as log,

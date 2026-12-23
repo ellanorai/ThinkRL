@@ -1,6 +1,6 @@
 # Compare ThinkRL trainers on GSM8K
 
-## RTX 4060 integration check for all 17 trainers
+## RTX 4060 benchmark for all 17 trainers
 
 The launcher checks the local branch before it imports GPU dependencies. It never switches branches or pulls updates.
 Use a current checkout of `fix/trainer-audit-colab`. See [the CPU review](CPU_REVIEW.md).
@@ -9,17 +9,43 @@ In the repository root, activate the prepared Python environment with CUDA PyTor
 unless the pinned Qwen model and GSM8K data are in the Hugging Face cache.
 
 ```sh
-python examples/colab/run_4060.py
+git switch fix/trainer-audit-colab
+git pull --ff-only
+python examples/colab/run_4060.py --benchmark
 ```
+
+Each job starts with a new copy of Qwen2.5-0.5B-Instruct and a fresh rank-16 LoRA adapter.
+Each trainer receives the same 64 GSM8K training questions. The benchmark compares
+each trained model with the base on the same 128 test questions. The sampler excludes
+the earlier 250 test questions and removes normalized question matches between splits.
+The base runs once per launch on the 4060. Cache reuse requires matching evaluation settings.
+Training uses seed 42, up to 256 new tokens and groups of two where applicable.
+Greedy evaluation uses up to 384 new tokens to reduce incomplete answers.
+This changes both the test set and the evaluation budget. Compare scores within this run only.
+
+Allow about 12 hours as a planning estimate from earlier laptop times. Power limits,
+cooling and generated answer lengths affect the duration. The live estimate updates
+after each job. The launcher has no 12-hour cutoff.
+
+Read `comparison.csv` in the ZIP. Check the status and optimizer steps first.
+The primary result is `change_vs_base_pp`, the change in numeric accuracy in percentage points.
+`wins` counts answers that changed from wrong to correct. `losses` counts the reverse.
+`paired_p` is the two-sided exact McNemar test on those changes. `bonferroni_p`
+adjusts it for all 17 comparisons. A positive change with an adjusted value below
+0.05 gives stronger evidence of improvement on this sample. `strict_change_pp`
+also requires the requested final answer format. One question changes accuracy by
+0.78 percentage points. A single training seed cannot measure variation between runs.
+Use a separate test set if you tune settings after reviewing these results.
+
+### Short integration check
+
+Omit `--benchmark` for the original 16-train / 16-test check with 256 tokens for both stages.
+
+### Operation and output
 
 Leave the terminal open. On Windows the launcher requests that the system stay awake.
 Keep the machine powered and the lid open. The launcher checks the GPU, versions, rows and prompt hash.
 Each method must pass a controlled update check. The queue starts with Dr. GRPO.
-Each job uses 16 training questions and the same 16 separate test questions, seed 42,
-groups of two where applicable, and up to 256 new tokens. The first evaluation measures
-the base model on this GPU. Other jobs in this launch reuse that score.
-Each test answer changes accuracy by 6.25 percentage points. Use this check to detect
-integration errors. Use a larger independent evaluation to estimate quality.
 
 The legacy grader gives 2 for a correct formatted answer, 1 for other correct answers
 and 0 for wrong answers. COPO uses these scores to rank candidates. KTO and STaR
