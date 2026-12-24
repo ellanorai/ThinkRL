@@ -19,6 +19,7 @@ import torch.nn as nn
 from torch.optim import Optimizer
 
 from thinkrl.algorithms.base import BaseRLHFAlgorithm
+from thinkrl.algorithms.policy_update import PolicyUpdate
 from thinkrl.models.loss import DPOLoss
 from thinkrl.utils.logging import get_logger
 
@@ -100,6 +101,9 @@ class DPOAlgorithm(BaseRLHFAlgorithm):
             beta=config.beta,
             label_smoothing=config.label_smoothing,
             ipo=(config.loss_type == "ipo"),
+        )
+        self.update = PolicyUpdate(
+            self.policy_model, self.optimizer, config.gradient_accumulation_steps, config.clip_grad_norm
         )
 
         logger.info(
@@ -210,24 +214,13 @@ class DPOAlgorithm(BaseRLHFAlgorithm):
         assert self.optimizer is not None, "Optimizer not initialized"
 
         self.policy_model.train()
-        self.optimizer.zero_grad()
 
         loss_dict = self.compute_loss(batch)
         loss = loss_dict["loss"]
-
-        loss.backward()
-
-        grad_norm = 0.0
-        if self.config.clip_grad_norm > 0:
-            grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
-                self.policy_model.parameters(), self.config.clip_grad_norm
-            )
-            grad_norm = float(grad_norm_tensor.item())
-
-        self.optimizer.step()
+        grad_norm = self.update.backward(loss)
 
         metrics = {k: float(v.item()) if isinstance(v, torch.Tensor) else float(v) for k, v in loss_dict.items()}
-        metrics["grad_norm"] = grad_norm
+        metrics["grad_norm"] = float(grad_norm)
 
         return metrics
 

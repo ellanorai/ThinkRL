@@ -193,10 +193,38 @@ def main():
         choices=["two-to-one"],
         help="2 for formatted correct, 1 for other correct, 0 for wrong. Preserve binary PRIME and fixed pairs.",
     )
+    parser.add_argument(
+        "--pairs-jsonl",
+        type=Path,
+        default=None,
+        help="Optional precomputed preference pairs JSONL for dpo/ipo/orpo (replaces +/-1 gold pairs).",
+    )
+    parser.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation steps for dpo/ipo/orpo.")
+    parser.add_argument("--ipo-tau", type=float, default=None, help="Override IPO tau hyperparameter.")
+    parser.add_argument("--ipo-length-norm", action="store_true", help="Enable IPO length normalization.")
+    parser.add_argument("--value-lr", type=float, default=None, help="Override critic learning rate for ppo/vapo.")
+    parser.add_argument("--rollout-batch-size", type=int, default=1, help="Prompts per rollout for online trainers.")
+    parser.add_argument("--ppo-epochs", type=int, default=None, help="Override PPO n_epochs.")
+    parser.add_argument("--ppo-mini-batch", type=int, default=None, help="Override PPO mini-batch size.")
+    parser.add_argument(
+        "--copo-no-original-pairs",
+        action="store_true",
+        help="Train COPO purely on online rollouts without appending gold original_pairs.",
+    )
+    parser.add_argument(
+        "--copo-update-ref-every", type=int, default=None, help="Override COPO update_reference_every."
+    )
+    parser.add_argument(
+        "--encoder-fp16",
+        action="store_true",
+        help="Load COPO frozen feature encoder in float16 to reduce VRAM usage.",
+    )
     args = parser.parse_args()
     eval_limit = args.max_new_tokens if args.eval_max_new_tokens is None else args.eval_max_new_tokens
-    if eval_limit < 1:
-        parser.error("--eval-max-new-tokens must be positive")
+    if eval_limit < 1 or args.grad_accum < 1 or args.rollout_batch_size < 1:
+        parser.error("--eval-max-new-tokens, --grad-accum, and --rollout-batch-size must be positive")
+    if args.pairs_jsonl is not None and args.algorithm not in {"ipo", "orpo", "dpo"}:
+        parser.error("--pairs-jsonl is only supported for dpo, ipo, and orpo")
     if (
         min(args.train_size, args.eval_size, args.max_new_tokens, args.eval_batch_size, args.lora_r, args.lr) <= 0
         or args.group_size < 2
@@ -315,7 +343,9 @@ def main():
         "rows": rows,
         "hyperparams": {
             "format_bonus": bonus,
-            "reward_rule": "two_to_one"
+            "reward_rule": "on_policy_pairs"
+            if args.pairs_jsonl is not None
+            else "two_to_one"
             if bonus == 1
             else "correct_only_v2"
             if name not in {"ipo", "dpo", "orpo"}

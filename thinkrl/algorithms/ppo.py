@@ -211,11 +211,16 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
 
         # GAE. Advantages are left un-normalized here so that `returns` is the actual
         # discounted return; whitening first would make the critic's target a unitless
-        # quantity plus a value estimate. The policy term is normalized per minibatch below.
-        # The attention mask keeps the value head's output on padding slots, which is
-        # untrained and arbitrary, out of the backward recursion.
+        # quantity plus a value estimate. The attention mask keeps the value head's
+        # output on padding slots, which is untrained and arbitrary, out of the recursion.
         advantages = self.compute_gae_advantages(dense_rewards, old_values, normalize=False, action_mask=actions)
         returns = advantages + old_values
+
+        # Whiten across the full rollout only when rewards actually vary; on tied
+        # batches (e.g., all [0, 0] or [1, 1]), normalizing rescales tiny `R - V(s)`
+        # critic residuals to unit variance and flips the sign on half the tokens.
+        if self.config.normalize_advantages and self.has_reward_variance(rewards, actions):
+            advantages = self.normalize_actions(advantages, actions)
 
         # 4. Prepare Dataset for Mini-batching
         # Flatten batches for shuffling
@@ -238,10 +243,6 @@ class PPOAlgorithm(BaseRLHFAlgorithm):
                 (mb_input_ids, mb_mask, mb_labels, mb_old_log_probs, mb_old_values, mb_advantages, mb_returns) = (
                     x.to(device) for x in mb
                 )
-
-                # Normalize advantages (Minibatch level)
-                if self.config.normalize_advantages:
-                    mb_advantages = self.normalize_actions(mb_advantages, self.completion_mask(mb_labels, mb_mask))
 
                 training_batch = {
                     "input_ids": mb_input_ids,

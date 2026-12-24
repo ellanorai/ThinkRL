@@ -371,6 +371,14 @@ class BaseRLHFAlgorithm(ABC):
         return rewards.masked_fill(~mask, 0)
 
     @staticmethod
+    def has_reward_variance(rewards: torch.Tensor, mask: torch.Tensor) -> bool:
+        """Return False when all valid outcomes are tied (whitening would amplify critic noise)."""
+        if rewards.ndim == 1:
+            return bool(rewards.numel() > 1 and rewards.max() > rewards.min())
+        valid = rewards[mask]
+        return bool(valid.numel() > 1 and valid.max() > valid.min())
+
+    @staticmethod
     def normalize_actions(values, mask):
         valid = values[mask].float()
         if valid.numel() > 1:

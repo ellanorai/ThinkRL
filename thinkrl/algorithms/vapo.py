@@ -272,6 +272,11 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
 
         advantages = self.compute_adaptive_gae(dense_rewards, old_values, lambdas_policy, action_mask=actions)
 
+        # Whiten across the full rollout only when rewards actually vary; on tied
+        # batches, normalizing rescales tiny `R - V(s)` critic residuals to unit variance.
+        if self.config.normalize_advantages and self.has_reward_variance(rewards, actions):
+            advantages = self.normalize_actions(advantages, actions)
+
         # --- 3. Training Loop ---
         dataset = TensorDataset(
             input_ids,
@@ -305,9 +310,6 @@ class VAPOAlgorithm(BaseRLHFAlgorithm):
                     mb_returns,
                     mb_raw_rewards,
                 ) = (x.to(device) for x in mb)
-
-                if self.config.normalize_advantages:
-                    mb_advantages = self.normalize_actions(mb_advantages, self.completion_mask(mb_labels, mb_mask))
 
                 training_batch = {
                     "input_ids": mb_input_ids,
