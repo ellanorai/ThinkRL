@@ -165,6 +165,9 @@ ThinkRL provides a full-stack solution for modern alignment:
 <a id="quick-start"></a>
 ## 🎬 Quick Start
 
+See the [ThinkRL agent guide](./AGENTS.md) for all 17 commands, dataset formats,
+a custom reward function, a Python training script and checkpoint verification.
+
 ### Installation
 
 > **Note**: ThinkRL is currently not available on PyPI. Please install from source.
@@ -214,7 +217,7 @@ trainer.train()
 **2. Test IPO and Dr.GRPO**
 
 Use the [Colab instructions](./examples/colab/README.md) to compare the same base model
-with two independently trained checkpoints. Use the [algorithm test report](./examples/colab/readiness.md)
+with two independently trained checkpoints. Use the [algorithm test report](./examples/colab/reports/readiness.md)
 to check which trainers support your feedback source.
 
 For online training, select a reward function that measures the task. Several commands
@@ -240,10 +243,6 @@ to a trusted Python file that defines `reward_fn` for your task.
 - [GRPO on a reasoning dataset](./examples/reasoning/train_grpo.py)
 - [REINFORCE++](./examples/reasoning/train_reinforce_pp.py)
 - [STaR](./examples/reasoning/train_star.py)
-
-The files `chain_of_thought.py`, `multi_step_reasoning.py` and `tree_of_thought.py`
-in `examples/reasoning/` are empty placeholders. They do not train a model.
-
 - [Custom reward functions](./examples/example_universal_reward.py)
 
 DPO, PRM and multimodal PAPO examples are not written yet.
@@ -262,7 +261,7 @@ DPO, PRM and multimodal PAPO examples are not written yet.
 - **Data Pipeline**: Datasets, loaders, packing, processors
 - **Utilities**: Metrics (GPU-accelerated), checkpointing, logging, KL controller
 - **PEFT**: LoRA/QLoRA integration with multiple initialization strategies
-- [ORPO, RLOO and REINFORCE trainers](examples/colab/readiness.md) and [GSM8K benchmark](examples/colab/ThinkRL_GSM8K_Algorithms.ipynb)
+- [ORPO, RLOO and REINFORCE trainers](examples/colab/reports/readiness.md) and [GSM8K benchmark](examples/colab/ThinkRL_GSM8K_Algorithms.ipynb)
 - **vLLM Integration**: High-throughput generation client/worker
 
 ### 🚧 In Development
@@ -291,19 +290,18 @@ import torch
 
 def reward_fn(prompts: list[str], completions: list[str], **kwargs) -> torch.Tensor:
     """kwargs contains 'targets' when --target-column is set."""
-    targets = kwargs.get("targets") or [None] * len(completions)
-    return torch.tensor(
-        [1.0 if t and t in c else 0.0 for c, t in zip(completions, targets)],
-        dtype=torch.float,
-    )
+    from thinkrl.cli.reward_callback import exact_answer_reward
+
+    return exact_answer_reward(prompts, completions, **kwargs)
 ```
 
 ```bash
 thinkrl grpo ... --reward-fn my_reward.py:reward_fn
 ```
 
-The bundled `UniversalReward` covers math, code and `<think>`/`<answer>` structure
-checking; see `my_reward.py` in the repository root for a ready-made configuration.
+Save the example above as `my_reward.py`. See the [agent guide](./AGENTS.md)
+for a complete command and the [UniversalReward example](./examples/example_universal_reward.py)
+for other scoring rules.
 
 ### LoRA Merging
 ```bash

@@ -90,7 +90,7 @@ The tests in `tests/test_algorithms/test_paper_objectives.py` check the followin
 
 Run `python examples/colab/benchmark_gsm8k.py --require-cuda --output outputs/gsm8k`
 with ThinkRL and the Colab requirements installed. Use a new output path.
-The [notebook](ThinkRL_GSM8K_DrGRPO.ipynb) installs dependencies and checks the branch.
+The [notebook](../ThinkRL_GSM8K_DrGRPO.ipynb) installs dependencies and checks the branch.
 
 The pilot uses [Dr.GRPO](https://arxiv.org/abs/2503.20783). It subtracts the group mean
 without dividing by the reward standard deviation. The loss divisor is four answers

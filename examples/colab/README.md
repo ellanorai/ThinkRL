@@ -1,9 +1,12 @@
 # Compare ThinkRL trainers on GSM8K
 
+See [RTX 4060 results](RTX4060_RESULTS.md) for all 17 trainers and the five reruns.
+The [reports folder](reports/) contains earlier pilot results and review notes.
+
 ## RTX 4060 benchmark for all 17 trainers
 
 The launcher checks the local branch before it imports GPU dependencies. It never switches branches or pulls updates.
-Use a current checkout of `fix/trainer-audit-colab`. See [the CPU review](CPU_REVIEW.md).
+Use a current checkout of `fix/trainer-audit-colab`. See [the CPU review](reports/CPU_REVIEW.md).
 In the repository root, activate the prepared Python environment with CUDA PyTorch and the dependencies in
 `examples/colab/requirements.txt`. Use the 4060 as CUDA device 0. The first launch needs internet access
 unless the pinned Qwen model and GSM8K data are in the Hugging Face cache.
@@ -86,7 +89,7 @@ Synthetic pairs are a basic integration check. They do not represent human prefe
 Strict scoring checks the last line for `####` and the correct number. Legacy scoring allows
 a numeric fallback. Both modes default to binary rewards. Wrong answers receive zero even if they use the marker.
 The optional `--format-bonus` applies only to correct, formatted responses on supported online trainers.
-Use the same scoring, reward and grader versions for comparisons. See the [CPU stability investigation](CPU_STABILITY.md).
+Use the same scoring, reward and grader versions for comparisons. See the [CPU stability investigation](reports/CPU_STABILITY.md).
 The notebook uses Qwen2.5-0.5B-Instruct. Use the same settings across the runs you compare.
 
 ### Base scores
@@ -128,8 +131,8 @@ python examples/colab/benchmark_gsm8k_lora.py --base-only --base-mode fresh --ou
 The CLI saves the selected score in `base.json` and both scores in `outputs/base-cache`.
 The repository baseline files contain evaluation settings, row numbers and metrics only.
 
-The [local RTX 3050 pilot](./gsm8k-rtx3050.json) used SmolLM2-135M with a separate
-[direct-answer protocol](./readiness.md). The base model got 2 of 100 correct. Dr.GRPO got 3 of 100.
+The [local RTX 3050 pilot](reports/gsm8k-rtx3050.json) used SmolLM2-135M with a separate
+[direct-answer protocol](reports/readiness.md). The base model got 2 of 100 correct. Dr.GRPO got 3 of 100.
 Only 6 of 128 groups contained a mix of correct and incorrect answers.
 
 ## Test SmolLM2-135M with IPO and Dr.GRPO
@@ -137,7 +140,7 @@ Only 6 of 128 groups contained a mix of correct and incorrect answers.
 Use [the GPU notebook](./ThinkRL_IPO_DrGRPO.ipynb) to load the latest commit on `fix/trainer-audit-colab`. The notebook displays the commit and checks the import path.
 Select a GPU runtime in Google Colab and run all cells.
 
-For a math test with binary rewards, use the [GSM8K notebook](./ThinkRL_GSM8K_DrGRPO.ipynb). See the [protocol and trainer checks](./readiness.md).
+For a math test with binary rewards, use the [GSM8K notebook](./ThinkRL_GSM8K_DrGRPO.ipynb). See the [protocol and trainer checks](reports/readiness.md).
 
 ## Use local changes
 
@@ -180,7 +183,7 @@ This test measures performance on one task after training on the same task.
 
 ## RTX 3050 results
 
-The [score report](./rtx3050-results.json) contains the test settings and question hashes.
+The [score report](reports/rtx3050-results.json) contains the test settings and question hashes.
 This run used the 6 GB laptop GPU and the default sample counts.
 
 | Model | Accuracy | Length-normalized accuracy | Peak PyTorch memory during training |
