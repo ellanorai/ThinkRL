@@ -144,3 +144,31 @@ def test_paired_gains_use_question_ids(monkeypatch):
     assert paired_changes(score([]), score(range(10)), range(10)) == (10, 0, 2 / 1024)
     with pytest.raises(ValueError):
         paired_changes(score([5]), score([1]), range(3))
+
+
+@pytest.mark.parametrize("fail_at", [None, "cli", "integration", "benchmark"])
+def test_audit_gate(tmp_path, monkeypatch, fail_at):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples/colab"))
+    import run_4060_audit as audit
+
+    monkeypatch.setattr(audit.checks.runner, "ROOT", tmp_path)
+    monkeypatch.setattr(audit.checks, "require_branch", lambda: None)
+    monkeypatch.setattr(audit.subprocess, "check_output", lambda *a, **kw: "commit")
+    stages = []
+
+    def simulate(command, emit, **kwargs):
+        stage = "cli" if "--check-cli" in command else Path(command[-1]).name
+        stages.append(stage)
+        emit(stage)
+        if stage == fail_at:
+            raise RuntimeError(stage)
+
+    monkeypatch.setattr(audit, "run_live", simulate)
+    assert audit.main() == int(bool(fail_at))
+    expected = ["cli", "integration", "benchmark"]
+    assert stages == (expected[: expected.index(fail_at) + 1] if fail_at else expected)
+    with ZipFile(next((tmp_path / "outputs").glob("*.zip"))) as bundle:
+        assert bundle.testzip() is None
+        report = json.loads(bundle.read("audit.json"))
+        assert report["commit"] == "commit"
+        assert report[stages[-1]] == ("failed" if fail_at else "passed")

@@ -353,7 +353,7 @@ class PRIMEAlgorithm(BaseRLHFAlgorithm):
             loss.backward()
 
             step_policy(self.policy_model, self.optimizer, self.config.clip_grad_norm)
-            policy_metrics_list.append({k: v.item() for k, v in pol_metrics.items()})
+            policy_metrics_list.append({**{k: v.item() for k, v in pol_metrics.items()}, "loss": loss.detach().item()})
 
         # Average policy metrics
         avg_pol_metrics = {

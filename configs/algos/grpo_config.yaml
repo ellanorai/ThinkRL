@@ -1,17 +1,17 @@
-# GRPO training configuration (nested schema loaded by ThinkRLConfig).
-# Algorithm hyperparameters match GRPOConfig defaults (thinkrl/algorithms/grpo.py).
-
+# Set data.dataset and cli.reward_fn before training.
 model:
   name_or_path: HuggingFaceTB/SmolLM2-135M
-  dtype: bfloat16
 
 algorithm:
   name: grpo
   learning_rate: 1.0e-6
   group_size: 64          # G in the paper
-  clip_epsilon: 0.2       # PPO-style clipping
   beta: 0.04              # KL penalty coefficient
   n_epochs: 1             # optimization epochs per rollout (mu)
-  clip_grad_norm: 1.0
-  advantage_eps: 1.0e-8
   use_vllm: false
+
+data:
+  dataset: null
+
+cli:
+  reward_fn: ./reward.py

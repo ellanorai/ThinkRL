@@ -37,7 +37,7 @@ def star(
     output_dir: Annotated[Path, Option("--output-dir", "-o", help="Output directory")] = Path("./star_output"),
     learning_rate: Annotated[float, Option("--learning-rate", "--lr", help="Learning rate")] = 1e-6,
     max_iterations: Annotated[int, Option("--max-iterations", help="Number of outer loops")] = 40,
-    warmup_steps: Annotated[int, Option("--warmup-steps", help="Linear warmup steps")] = 100,
+    warmup_steps: Annotated[int, Option("--warmup-steps", min=0, help="Linear warmup steps")] = 100,
     base_training_steps: Annotated[int, Option("--base-steps", help="Base fine-tuning steps in loop 0")] = 40,
     scaling_factor: Annotated[float, Option("--scaling-factor", help="Step scaling factor per loop")] = 1.2,
     lora_r: Annotated[int | None, Option("--lora-r", help="LoRA rank (enables LoRA if set)")] = None,

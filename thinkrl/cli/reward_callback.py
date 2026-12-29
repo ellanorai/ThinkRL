@@ -40,3 +40,23 @@ def load_reward_callback(path: Path | str, *, binary: bool = False):
         return rewards
 
     return score
+
+
+def model_reward(model, tokenizer, prompt_limit: int, response_limit: int):
+    """Score complete sequences on the reward model device, keeping the answer on overflow."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device).eval()
+    tokenizer.truncation_side = "left"
+    limit = prompt_limit + response_limit
+    config = getattr(getattr(model, "model", model), "config", None)
+    for cap in (getattr(config, "max_position_embeddings", None), getattr(tokenizer, "model_max_length", None)):
+        if isinstance(cap, int) and cap > 0:
+            limit = min(limit, cap)
+
+    @torch.no_grad()
+    def score(prompts, completions, **kwargs):
+        texts = [p + c for p, c in zip(prompts, completions, strict=True)]
+        encoded = tokenizer(texts, return_tensors="pt", padding=True, truncation=True, max_length=limit)
+        return model(input_ids=encoded["input_ids"].to(device), attention_mask=encoded["attention_mask"].to(device))
+
+    return score

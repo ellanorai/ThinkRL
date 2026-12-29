@@ -32,7 +32,7 @@ def test_shipped_config_loads_through_the_real_loader(path):
 
 @pytest.mark.parametrize("path", YAML_FILES, ids=_relative)
 def test_shipped_config_uses_known_sections(path):
-    known = {"model", "algorithm", "distributed", "data", "logging", "peft"}
+    known = {"cli", "model", "algorithm", "distributed", "data", "logging", "peft"}
     data = yaml.safe_load(path.read_text())
 
     assert isinstance(data, dict), f"{path.name} did not parse into a mapping"

@@ -56,6 +56,7 @@ def dpo(
     num_train_epochs: Annotated[int, Option("--num-train-epochs", "--epochs", help="Number of training epochs")] = 1,
     per_device_train_batch_size: Annotated[int, Option("--batch-size", "-b", help="Per-device batch size")] = 4,
     loss_type: Annotated[str, Option("--loss-type", help="Loss type: sigmoid, hinge, ipo")] = "sigmoid",
+    grad_accum: Annotated[int, Option("--grad-accum", "--gradient-accumulation-steps", min=1)] = 1,
     lora_r: Annotated[int | None, Option("--lora-r", help="LoRA rank (enables LoRA if set)")] = None,
     bf16: Annotated[bool, Option("--bf16/--no-bf16", help="Use bfloat16 precision")] = True,
     trust_remote_code: Annotated[bool, Option("--trust-remote-code/--no-trust-remote-code")] = False,
@@ -145,6 +146,7 @@ def dpo(
         ref_model=ref_model_inst,
         config=DPOConfig(
             learning_rate=learning_rate,
+            gradient_accumulation_steps=grad_accum,
             beta=beta,
             loss_type=loss_type,
         ),

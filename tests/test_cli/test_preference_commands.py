@@ -14,11 +14,15 @@ from typer.testing import CliRunner
 from thinkrl.cli.main import app
 
 
+COMMANDS = "rloo orpo reinforce grpo dr-grpo dapo gspo papo prime ppo vapo kto star reinforce-pp ipo dpo copo".split()
+EXAMPLES = "example_kto example_grpo example_reinforce_pp example_star".split()
+
+
 @pytest.mark.parametrize(
-    "command",
-    "rloo orpo reinforce grpo dr-grpo dapo gspo papo prime ppo vapo kto star reinforce-pp ipo dpo copo example_kto example_grpo example_reinforce_pp example_star".split(),
+    "command,via_yaml",
+    [(name, False) for name in COMMANDS + EXAMPLES] + [(name, True) for name in COMMANDS],
 )
-def test_command_changes_checkpoint(command, tmp_path, monkeypatch):
+def test_command_changes_checkpoint(command, tmp_path, monkeypatch, via_yaml):
     model_dir = tmp_path / "base"
     output = tmp_path / command
     torch.manual_seed(5)
@@ -76,13 +80,13 @@ def test_command_changes_checkpoint(command, tmp_path, monkeypatch):
         monkeypatch.setattr(sys, "argv", args)
         runpy.run_path(str(script), run_name="__main__")
     else:
-        run_command(command, model, model_dir, dataset, output, tmp_path, tok)
+        run_command(command, model, model_dir, dataset, output, tmp_path, tok, via_yaml)
     trained = GPT2LMHeadModel.from_pretrained(output)
     assert all(torch.isfinite(p).all() for p in trained.parameters())
     assert not torch.equal(model.transformer.wte.weight, trained.transformer.wte.weight)
 
 
-def run_command(command, model, model_dir, dataset, output, tmp_path, tok):
+def run_command(command, model, model_dir, dataset, output, tmp_path, tok, via_yaml):
     args = [
         command,
         "--model",
@@ -126,8 +130,10 @@ def run_command(command, model, model_dir, dataset, output, tmp_path, tok):
             "--num-generations",
             "2",
         ]
-    if command == "orpo":
+    if command in ("orpo", "dpo"):
         args += ["--grad-accum", "3"]
+    if command == "dpo":
+        args += ["--loss-type", "hinge"]
     if command not in ("dpo", "ipo", "orpo"):
         args += ["--max-new-tokens", "4"]
         if command != "copo":
@@ -138,5 +144,26 @@ def run_command(command, model, model_dir, dataset, output, tmp_path, tok):
             args += ["--reward-fn", str(callback)]
         if command in ("rloo", "reinforce", "kto"):
             args += ["--steps", "1"]
+    if via_yaml:
+        options = {}
+        extra = iter(args[9:])
+        for key in extra:
+            if key.startswith("--no-"):
+                options[key[5:]] = False
+            else:
+                options[key[2:]] = next(extra)
+        path = tmp_path / "train.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "model": {"name_or_path": str(model_dir)},
+                    "algorithm": {"name": command, "learning_rate": 0.001},
+                    "data": {"dataset": str(dataset)},
+                    "logging": {"output_dir": str(output)},
+                    "cli": options,
+                }
+            )
+        )
+        args = ["train", "--config", str(path)]
     result = CliRunner().invoke(app, args, catch_exceptions=False)
     assert result.exit_code == 0, result.output

@@ -65,13 +65,13 @@ def test_resolve_algorithm_name_reads_both_shapes():
 
 
 def test_unsupported_algorithm_fails_by_name(tmp_path):
-    config = _write(tmp_path, _config_dict(algorithm="dpo"))
+    config = _write(tmp_path, _config_dict(algorithm="unknown"))
 
     result = runner.invoke(app, ["train", "--config", config])
 
     assert result.exit_code != 0
     combined = result.stdout + (result.stderr or "")
-    assert "thinkrl dpo --help" in combined
+    assert "unknown" in combined
     assert "grpo" in combined, "the error should name what is supported"
 
 

@@ -3,6 +3,35 @@
 See [RTX 4060 results](RTX4060_RESULTS.md) for all 17 trainers and the five reruns.
 The [reports folder](reports/) contains earlier pilot results and review notes.
 
+## RTX 4060 audit handoff
+
+Use the prepared CUDA environment with [these dependencies](requirements.txt).
+Connect AC power. Run these commands from the repository root.
+
+```sh
+git switch fix/trainer-audit-colab
+git pull --ff-only
+python examples/colab/run_4060_audit.py
+```
+
+Allow about four hours for planning. The previous five-method stage took
+2 h 39 min including preference generation. Downloads, power limits and
+the two checks below can change the total.
+
+1. Train and reload tiny DPO, PPO and VAPO LoRA adapters. This checks hinge
+   loss, gradient accumulation and local reward-model scoring.
+2. Run the 17 Qwen2.5-0.5B-Instruct integration checks with 16 training
+   questions and 16 test questions per method. These checks test updates.
+3. If both checks pass, repeat [the five-method benchmark](run_5_algos_overnight.py)
+   with seed 42. DPO, IPO and ORPO share 256 preference pairs. PPO and COPO
+   use 128 training questions. Compare each method with the base on 256
+   test questions. Repeated results on this split are regression comparisons.
+
+Send the final `outputs/gsm8k-4060-audit-*.zip`. It contains the commit,
+stage status, elapsed time, logs and available results. If a stage fails,
+the launcher skips subsequent stages and includes the error. This run
+uses local generation. It does not test vLLM or NCCL.
+
 ## RTX 4060 benchmark for all 17 trainers
 
 The launcher checks the local branch before it imports GPU dependencies. It never switches branches or pulls updates.

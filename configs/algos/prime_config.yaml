@@ -1,0 +1,13 @@
+# Set data.dataset before training. Use cli for additional command options.
+model:
+  name_or_path: HuggingFaceTB/SmolLM2-135M
+
+algorithm:
+  name: prime
+
+data:
+  dataset: null
+
+cli:
+  learning_rate: 1.0e-6  # Policy rate. The PRM has a separate rate.
+  reward_fn: ./reward.py

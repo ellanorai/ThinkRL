@@ -40,8 +40,10 @@ def gspo(
     epsilon_low: Annotated[float, Option("--epsilon-low", help="Lower clip range for the sequence ratio")] = 3e-4,
     epsilon_high: Annotated[float, Option("--epsilon-high", help="Upper clip range for the sequence ratio")] = 4e-4,
     group_size: Annotated[int, Option("--group-size", "-g", help="Completions sampled per prompt")] = 4,
-    num_train_epochs: Annotated[int, Option("--num-train-epochs", "--epochs", help="Epochs per rollout")] = 1,
+    epochs: Annotated[int, Option("--epochs", "--num-train-epochs", min=1, help="Dataset passes")] = 1,
+    update_epochs: Annotated[int, Option("--update-epochs", min=1, help="Epochs per rollout")] = 1,
     per_device_train_batch_size: Annotated[int, Option("--batch-size", "-b", help="Prompts per rollout")] = 4,
+    lora_r: Annotated[int, Option("--lora-r", min=0, help="Policy LoRA rank (0 disables LoRA)")] = 0,
     max_new_tokens: Annotated[int, Option("--max-new-tokens", help="Generation budget per prompt")] = 256,
     bf16: Annotated[bool, Option("--bf16/--no-bf16", help="Use bfloat16 precision")] = True,
     trust_remote_code: Annotated[
@@ -74,7 +76,7 @@ def gspo(
     typer.echo(f"Learning rate: {learning_rate}")
     typer.echo(f"Clip range: [{epsilon_low}, {epsilon_high}]")
     typer.echo(f"Group size: {group_size}")
-    typer.echo(f"Epochs per rollout: {num_train_epochs}")
+    typer.echo(f"Epochs per rollout: {update_epochs}")
     typer.echo(f"Batch size: {per_device_train_batch_size}")
     typer.echo(f"BF16: {bf16}")
     typer.echo()
@@ -92,7 +94,12 @@ def gspo(
 
     typer.echo("Loading model...")
     policy_model = get_model(
-        model, model_type="actor", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False
+        model,
+        model_type="actor",
+        lora_rank=lora_r,
+        bf16=bf16,
+        trust_remote_code=trust_remote_code,
+        use_flash_attention=False,
     )
 
     tokenizer = AutoTokenizer.from_pretrained(model, padding_side="left")
@@ -132,7 +139,7 @@ def gspo(
             epsilon_low=epsilon_low,
             epsilon_high=epsilon_high,
             group_size=group_size,
-            n_epochs=num_train_epochs,
+            n_epochs=update_epochs,
         ),
         generation_config=GenerationConfig(
             max_new_tokens=max_new_tokens,
@@ -158,7 +165,7 @@ def gspo(
             err=True,
         )
         raise typer.Exit(code=1)
-    trainer.train(steps=total_steps, batch_size=per_device_train_batch_size)
+    trainer.train(steps=total_steps * epochs, batch_size=per_device_train_batch_size)
 
     typer.echo("Training complete.")
 

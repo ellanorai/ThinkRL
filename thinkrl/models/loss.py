@@ -376,6 +376,7 @@ class DPOLoss(nn.Module):
         beta: float = 0.1,
         label_smoothing: float = 0.0,
         ipo: bool = False,
+        hinge: bool = False,
     ):
         """
         Initialize DPO loss.
@@ -384,11 +385,13 @@ class DPOLoss(nn.Module):
             beta: Temperature parameter
             label_smoothing: Label smoothing factor
             ipo: Use IPO variant instead of standard DPO
+            hinge: Use the unit-margin DPO hinge objective
         """
         super().__init__()
         self.beta = beta
         self.label_smoothing = label_smoothing
         self.ipo = ipo
+        self.hinge = hinge
 
     def forward(
         self,
@@ -417,7 +420,9 @@ class DPOLoss(nn.Module):
         chosen_rewards = self.beta * chosen_logratios
         rejected_rewards = self.beta * rejected_logratios
 
-        if self.ipo:
+        if self.hinge:
+            loss = F.relu(1 - (chosen_rewards - rejected_rewards))
+        elif self.ipo:
             # IPO loss
             loss = (chosen_logratios - rejected_logratios - 1 / (2 * self.beta)) ** 2
         else:

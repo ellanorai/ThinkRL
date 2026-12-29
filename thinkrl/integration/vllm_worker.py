@@ -94,11 +94,7 @@ def _receive_weights(app: FastAPI) -> None:
     try:
         model = _get_vllm_model(app.state.engine)
 
-        stream_ctx = (
-            torch.cuda.stream(nccl_stream)
-            if nccl_stream is not None
-            else contextlib.nullcontext()
-        )
+        stream_ctx = torch.cuda.stream(nccl_stream) if nccl_stream is not None else contextlib.nullcontext()
 
         with stream_ctx:
             # Group parameters by dtype (same ordering as client)
@@ -146,7 +142,6 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             model=args.model,
             gpu_memory_utilization=args.gpu_memory_utilization,
             dtype=args.dtype,
-            disable_log_requests=True,
             enforce_eager=True,  # Required for weight updates (disables CUDA graphs)
         )
         app.state.engine = AsyncLLMEngine.from_engine_args(engine_args)
@@ -193,9 +188,11 @@ def create_app(args: argparse.Namespace) -> FastAPI:
     @app.get("/metrics")
     async def metrics():
         """Basic metrics endpoint."""
-        return JSONResponse({
-            "requests_served": getattr(app.state, "request_counter", 0),
-        })
+        return JSONResponse(
+            {
+                "requests_served": getattr(app.state, "request_counter", 0),
+            }
+        )
 
     @app.post("/generate")
     async def generate(request: Request):
@@ -220,10 +217,7 @@ def create_app(args: argparse.Namespace) -> FastAPI:
                 final = output
             return final
 
-        tasks = [
-            _generate_single(prompt, f"req_{app.state.request_counter}_{i}")
-            for i, prompt in enumerate(prompts)
-        ]
+        tasks = [_generate_single(prompt, f"req_{app.state.request_counter}_{i}") for i, prompt in enumerate(prompts)]
         results = await asyncio.gather(*tasks)
 
         app.state.request_counter += len(prompts)
@@ -234,30 +228,29 @@ def create_app(args: argparse.Namespace) -> FastAPI:
 
         for output in results:
             if output is None:
-                texts.append("")
-                continue
+                raise RuntimeError("vLLM returned no final generation")
 
             # Assuming n=1 (first completion)
             completion = output.outputs[0]
             texts.append(completion.text)
 
-            if completion.token_ids:
-                token_ids_list.append(list(completion.token_ids))
+            token_ids_list.append(list(completion.token_ids))
 
-            if completion.logprobs:
-                # Extract log probability of the chosen token at each step
-                seq_logprobs = []
-                for step_logprobs in completion.logprobs:
-                    if step_logprobs:
-                        top_token = next(iter(step_logprobs))
-                        seq_logprobs.append(step_logprobs[top_token].logprob)
-                log_probs_list.append(seq_logprobs)
+            if completion.logprobs is not None:
+                log_probs_list.append(
+                    [
+                        scores[token].logprob
+                        for token, scores in zip(completion.token_ids, completion.logprobs, strict=True)
+                    ]
+                )
 
-        return JSONResponse({
-            "text": texts,
-            "token_ids": token_ids_list,
-            "log_probs": log_probs_list,
-        })
+        return JSONResponse(
+            {
+                "text": texts,
+                "token_ids": token_ids_list,
+                "log_probs": log_probs_list,
+            }
+        )
 
     @app.post("/check_weights")
     async def check_weights(request: Request):

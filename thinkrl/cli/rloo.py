@@ -16,6 +16,7 @@ def rloo(
     ],
     target_column: Annotated[str, Option("--target-column")] = "answer",
     steps: Annotated[int, Option("--steps", min=1)] = 100,
+    lora_r: Annotated[int, Option("--lora-r", min=0, help="Policy LoRA rank (0 disables LoRA)")] = 0,
     max_new_tokens: Annotated[int, Option("--max-new-tokens", min=1)] = 128,
     num_samples: Annotated[int, Option("--num-samples", "--group-size", min=2)] = 4,
     kl_coeff: Annotated[float, Option("--kl-coeff", min=0)] = 0.05,
@@ -34,11 +35,14 @@ def rloo(
     seed: Annotated[int, Option("--seed")] = 42,
 ):
     """Train RLOO with a leave-one-out baseline for each prompt."""
+    from typing import cast
+
     from transformers import AutoTokenizer, GenerationConfig, set_seed
 
     from thinkrl.algorithms.rloo import RLOOConfig
     from thinkrl.cli.reward_callback import load_reward_callback
     from thinkrl.data.datasets import RLHFDataset
+    from thinkrl.models.actor import Actor
     from thinkrl.models.loader import get_model
     from thinkrl.training.rloo_trainer import RLOOTrainer
 
@@ -60,7 +64,7 @@ def rloo(
     if not len(data):
         raise typer.BadParameter("No valid training examples. Check the dataset columns.")
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    policy = get_model(model, model_type="actor", bf16=bf16, use_flash_attention=False).to(device)
+    policy = get_model(model, model_type="actor", lora_rank=lora_r, bf16=bf16, use_flash_attention=False).to(device)
     reference = (
         get_model(ref_model, model_type="ref", bf16=bf16, use_flash_attention=False).to(device) if ref_model else None
     )
@@ -85,7 +89,7 @@ def rloo(
         typer.echo("Dry run complete.")
         return
     trainer.train(steps=steps, batch_size=batch_size)
-    policy.save_pretrained(str(output_dir))
+    cast(Actor, policy).save_pretrained(str(output_dir))
     tokenizer.save_pretrained(str(output_dir))
     typer.echo(f"Saved RLOO checkpoint to {output_dir}")
 

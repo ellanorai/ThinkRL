@@ -16,6 +16,7 @@ def reinforce(
     ],
     target_column: Annotated[str, Option("--target-column")] = "answer",
     steps: Annotated[int, Option("--steps", min=1)] = 100,
+    lora_r: Annotated[int, Option("--lora-r", min=0, help="Policy LoRA rank (0 disables LoRA)")] = 0,
     max_new_tokens: Annotated[int, Option("--max-new-tokens", min=1)] = 128,
     baseline: Annotated[str, Option("--baseline", help="none or moving_average")] = "none",
     prompt_column: Annotated[str, Option("--prompt-column")] = "prompt",
@@ -32,11 +33,14 @@ def reinforce(
     seed: Annotated[int, Option("--seed")] = 42,
 ):
     """Train REINFORCE with a scalar reward for each sampled response."""
+    from typing import cast
+
     from transformers import AutoTokenizer, GenerationConfig, set_seed
 
     from thinkrl.algorithms.reinforce import REINFORCEConfig
     from thinkrl.cli.reward_callback import load_reward_callback
     from thinkrl.data.datasets import RLHFDataset
+    from thinkrl.models.actor import Actor
     from thinkrl.models.loader import get_model
     from thinkrl.training.reinforce_trainer import REINFORCETrainer
 
@@ -60,7 +64,7 @@ def reinforce(
     if not len(data):
         raise typer.BadParameter("No valid training examples. Check the dataset columns.")
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    policy = get_model(model, model_type="actor", bf16=bf16, use_flash_attention=False).to(device)
+    policy = get_model(model, model_type="actor", lora_rank=lora_r, bf16=bf16, use_flash_attention=False).to(device)
     trainer = REINFORCETrainer(
         model=policy,
         tokenizer=tokenizer,
@@ -81,7 +85,7 @@ def reinforce(
         typer.echo("Dry run complete.")
         return
     trainer.train(steps=steps, batch_size=batch_size)
-    policy.save_pretrained(str(output_dir))
+    cast(Actor, policy).save_pretrained(str(output_dir))
     tokenizer.save_pretrained(str(output_dir))
     typer.echo(f"Saved REINFORCE checkpoint to {output_dir}")
 

@@ -128,7 +128,17 @@ def test_policy_update(name, device, tmp_path):
         auxiliary = extra.get("value_model", getattr(trainer.algorithm, "prm_model", None))
         if auxiliary is not None:
             old_aux = [param.detach().clone() for param in auxiliary.parameters()]
-        trainer.train(steps=1, batch_size=2)
+        if name == "grpo":
+            from unittest.mock import Mock
+
+            sink = Mock()
+            trainer.train(steps=1, batch_size=2, metric_logger=sink)
+            sink.log.assert_called_once()
+            assert "train/loss" in sink.log.call_args.args[0]
+        else:
+            metrics = trainer.train(steps=1, batch_size=2)
+            if name == "prime":
+                assert "loss" in metrics and torch.isfinite(torch.tensor(metrics["loss"]))
         if auxiliary is not None:
             assert any(not torch.equal(a, b) for a, b in zip(old_aux, auxiliary.parameters(), strict=True))
     elif name in ("dpo", "ipo", "orpo"):

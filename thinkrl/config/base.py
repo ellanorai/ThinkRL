@@ -9,7 +9,7 @@ Author: EllanorAI
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 import json
 import logging
 from pathlib import Path
@@ -213,6 +213,7 @@ class ThinkRLConfig:
     """Root configuration object."""
 
     model: ModelConfig = field(default_factory=ModelConfig)
+    cli: dict[str, Any] = field(default_factory=dict, kw_only=True)
     algorithm: Any = None  # Dynamically loaded config (e.g., PPOConfig)
     distributed: DistributedConfig = field(default_factory=DistributedConfig)
     data: DataConfig = field(default_factory=DataConfig)
@@ -272,24 +273,9 @@ class ThinkRLConfig:
                 # Lazy import to avoid circular dependency
                 from thinkrl.algorithms import get_config
 
-                ConfigClass = get_config(algo_name)
-                # Filter args that are valid for this config
-                # (Optional: specialized configs might accept **kwargs, but we can be safe)
-                # For now, we assume ConfigClass accepts relevant kwargs or we pass all
-                # if it uses **kwargs (most do via dataclass or explicit init)
-                # However, clean dataclasses don't take extra args by default unless __init__ is custom.
-                # All ours are dataclasses.
-                # Best practice: Filter keys against __annotations__
-                valid_keys = ConfigClass.__annotations__.keys()
-                # Also include fields if defined via dataclass field() (handled by annotations usually)
-
-                # Check if the class allows extra args (unlikely for pure dataclass)
-                # We will just pass what matches
+                ConfigClass = get_config(algo_name.replace("-", "_"))
+                valid_keys = {item.name for item in fields(ConfigClass) if item.init}
                 filtered_args = {k: v for k, v in algo_data.items() if k in valid_keys}
-
-                # Special handling: some args might be passed that aren't in fields but handled by custom init?
-                # Our configs are pure dataclasses generally.
-                # Let's instantiate
                 algorithm = ConfigClass(**filtered_args)
 
                 # No algorithm config declares a `name` field, so the resolved name is lost
@@ -342,6 +328,7 @@ class ThinkRLConfig:
         result = {
             "model": asdict(self.model),
             "algorithm": algo_dict,
+            "cli": self.cli,
             "distributed": asdict(self.distributed),
             "data": asdict(self.data),
             "logging": asdict(self.logging),
@@ -433,9 +420,7 @@ class ThinkRLConfig:
             current = getattr(section, field_name, None)
             default = getattr(type(section)(), field_name, None)
             if current != default:
-                messages.append(
-                    f"{section_name}.{field_name}={current!r} has no effect: {reason}"
-                )
+                messages.append(f"{section_name}.{field_name}={current!r} has no effect: {reason}")
         return messages
 
 

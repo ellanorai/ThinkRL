@@ -43,7 +43,7 @@ def kto_cmd(
     entropy_coef: Annotated[float, Option("--entropy-coef", help="Entropy regularization coefficient")] = 0.0,
     batch_size: Annotated[int, Option("--batch-size", help="Batch size")] = 4,
     steps: Annotated[int, Option("--steps", help="Number of training steps")] = 1000,
-    n_epochs: Annotated[int, Option("--n-epochs", help="Number of epochs per rollout")] = 1,
+    n_epochs: Annotated[int, Option("--update-epochs", "--n-epochs", min=1, help="Number of epochs per rollout")] = 1,
     lora_r: Annotated[int | None, Option("--lora-r", help="LoRA rank (enables LoRA if set)")] = None,
     lora_init: Annotated[
         str, Option("--lora-init", help="LoRA init type: 'default', 'garbage', 'pissa', 'pissa_niter_[n]'")

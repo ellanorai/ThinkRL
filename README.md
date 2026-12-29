@@ -192,8 +192,19 @@ For example, run `thinkrl dr-grpo --help`. The 17 command names are
 - `copo`, `dapo`, `dpo`, `dr-grpo`, `grpo`, `gspo`, `ipo`, `kto`, `orpo`
 - `papo`, `ppo`, `prime`, `reinforce`, `reinforce-pp`, `rloo`, `star`, `vapo`
 
-The YAML command `thinkrl train --config` currently runs only GRPO with a placeholder
-length reward. Use `thinkrl grpo --reward-fn` with a trusted reward file for task training.
+Use [the YAML templates](configs/algos/) with any of the 17 commands. Set
+`model.name_or_path` and `data.dataset`. Use the `cli` section for other options.
+For example, `cli.lora_r: 8` enables LoRA. Only load trusted reward files.
+
+```bash
+thinkrl train --config configs/algos/dpo_config.yaml --override data.dataset=./pairs.jsonl --override cli.source=json --override cli.lora_r=8
+```
+
+`--epochs` counts dataset passes. To repeat optimization on each rollout, use
+`--update-epochs` (YAML `algorithm.n_epochs`). **Migration** — replace the old
+`--epochs` with `--update-epochs` for DAPO, Dr.GRPO, GSPO, PAPO, PPO, PRIME and VAPO
+to retain the same training budget. Step-based commands keep their step limits.
+DPO accepts `--grad-accum` and `--loss-type hinge`.
 DPO, IPO and ORPO need preference pairs. PRIME needs binary outcomes.
 COPO needs a trained reward model. Check each command before you reuse a dataset.
 
@@ -211,8 +222,7 @@ trainer.train()
 ```
 
 > **CoT / ToT trainers are not implemented yet.** `thinkrl.training.CoTTrainer` and
-> `CoTConfig` do not exist and importing them raises `ImportError`; the modules under
-> `thinkrl/reasoning/` are empty placeholders. See the In Development section below.
+> `CoTConfig` are unavailable. See [working reasoning examples](examples/reasoning/).
 
 **2. Test IPO and Dr.GRPO**
 
@@ -261,6 +271,7 @@ DPO, PRM and multimodal PAPO examples are not written yet.
 - **Data Pipeline**: Datasets, loaders, packing, processors
 - **Utilities**: Metrics (GPU-accelerated), checkpointing, logging, KL controller
 - **PEFT**: LoRA/QLoRA integration with multiple initialization strategies
+- [RTX 4060 audit and benchmark handoff](examples/colab/README.md#rtx-4060-audit-handoff)
 - [ORPO, RLOO and REINFORCE trainers](examples/colab/reports/readiness.md) and [GSM8K benchmark](examples/colab/ThinkRL_GSM8K_Algorithms.ipynb)
 - **vLLM Integration**: High-throughput generation client/worker
 

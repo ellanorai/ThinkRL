@@ -154,6 +154,7 @@ def fit(args, model, tok, dataset, solutions, reward_fn, optimizer, generation):
         generation.num_return_sequences = 1
         config.generation_batch_size = config.train_batch_size = 1
         config.base_training_steps = n
+        config.warmup_steps = 0  # Keep the fixed learning rate of the original benchmark.
         STaRTrainer(**common, dataset=dataset, reward_fn=reward_fn, generation_config=generation, config=config).train(
             iterations=1
         )

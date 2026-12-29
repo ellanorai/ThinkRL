@@ -101,14 +101,13 @@ class DPOAlgorithm(BaseRLHFAlgorithm):
             beta=config.beta,
             label_smoothing=config.label_smoothing,
             ipo=(config.loss_type == "ipo"),
+            hinge=config.loss_type == "hinge",
         )
         self.update = PolicyUpdate(
             self.policy_model, self.optimizer, config.gradient_accumulation_steps, config.clip_grad_norm
         )
 
-        logger.info(
-            f"Initialized DPO (beta={config.beta}, " f"loss_type={config.loss_type}, lr={config.learning_rate})"
-        )
+        logger.info(f"Initialized DPO (beta={config.beta}, loss_type={config.loss_type}, lr={config.learning_rate})")
 
     def get_batch_log_probs(
         self,
@@ -251,9 +250,6 @@ def create_dpo(
     """
     if config is None:
         config = DPOConfig(learning_rate=learning_rate, beta=beta, **kwargs)
-
-    if optimizer is None:
-        optimizer = torch.optim.AdamW(policy_model.parameters(), lr=learning_rate)
 
     return DPOAlgorithm(
         policy_model=policy_model,

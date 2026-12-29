@@ -240,10 +240,10 @@ def require_branch():
         raise SystemExit(f"Expected {BRANCH}, got {branch or 'detached HEAD'}. No jobs started.")
 
 
-def main(profile=CHECK):
+def main(profile=CHECK, output=None):
     require_branch()
     prefix = "gsm8k-4060-benchmark" if profile.benchmark else "gsm8k-4060"
-    folder = runner.ROOT / "outputs" / datetime.now().strftime(f"{prefix}-%Y%m%d-%H%M%S-%f")
+    folder = output or runner.ROOT / "outputs" / datetime.now().strftime(f"{prefix}-%Y%m%d-%H%M%S-%f")
     print(f"Each job uses {profile.train} training and {profile.test} test questions.", flush=True)
     folder.mkdir(parents=True)
     env = runner.environment()
@@ -308,10 +308,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Train on 64 questions and compare with base on 128 held-out questions",
     )
+    parser.add_argument("--output", type=Path, help="New directory for the integration results")
     parser.add_argument("--preflight", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     selected = BENCHMARK if args.benchmark else CHECK
     if args.preflight:
         preflight(selected)
     else:
-        raise SystemExit(main(selected))
+        raise SystemExit(main(selected, args.output))

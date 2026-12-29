@@ -294,6 +294,8 @@ class STaRTrainer:
         self.model.train()
 
         bs = self.config.train_batch_size
+        groups = self.algorithm.optimizer.param_groups
+        base_rates = [group["lr"] for group in groups]
         for step in tqdm(range(steps), desc="STaR training"):
             # Permutation-based sampling: cycle through data, reshuffle each epoch
             if step % len(collected_data) == 0:
@@ -324,7 +326,14 @@ class STaRTrainer:
                 "attention_mask": attn_mask.to(self.device),
             }
 
-            metrics = self.algorithm.training_step(batch_tensor)
+            scale = min(1.0, (step + 1) / max(1, self.config.warmup_steps))
+            try:
+                for group, rate in zip(groups, base_rates, strict=True):
+                    group["lr"] = rate * scale
+                metrics = self.algorithm.training_step(batch_tensor)
+            finally:
+                for group, rate in zip(groups, base_rates, strict=True):
+                    group["lr"] = rate
 
             if step % 10 == 0:
                 logger.debug(f"Step {step}/{steps}: Loss={metrics['loss_val']:.4f}")

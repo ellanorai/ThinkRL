@@ -2,8 +2,7 @@
 
 Generates completions for a set of prompts and scores them, either with a reward function
 of the same shape the trainers use, or against reference answers, or both. It exists so a
-policy can be measured without writing the loop by hand; benchmark harnesses belong in
-:mod:`thinkrl.evaluation.benchmarks`.
+policy can be measured without writing the loop by hand.
 """
 
 from __future__ import annotations

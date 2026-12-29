@@ -31,10 +31,13 @@ def orpo(
     seed: Annotated[int, Option("--seed")] = 42,
 ):
     """Train ORPO on prompt, chosen and rejected text without a reference."""
+    from typing import cast
+
     from transformers import AutoTokenizer, set_seed
 
     from thinkrl.algorithms.orpo import ORPOConfig
     from thinkrl.data.datasets import PreferenceDataset
+    from thinkrl.models.actor import Actor
     from thinkrl.models.loader import get_model
     from thinkrl.training.orpo_trainer import ORPOTrainer
 
@@ -75,7 +78,7 @@ def orpo(
         typer.echo("Dry run complete.")
         return
     trainer.train()
-    policy.save_pretrained(str(output_dir))
+    cast(Actor, policy).save_pretrained(str(output_dir))
     tokenizer.save_pretrained(str(output_dir))
     typer.echo(f"Saved ORPO checkpoint to {output_dir}")
 

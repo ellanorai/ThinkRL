@@ -187,7 +187,7 @@ class DPOTrainer:
                 "Check batch size and gradient_accumulation_steps against the dataset size."
             )
 
-        if hasattr(self.algorithm, "update") and getattr(self.algorithm.update, "pending", 0):
+        if hasattr(self.algorithm, "update") and getattr(self.algorithm.update, "pending", False):
             metrics["grad_norm"] = self.algorithm.update.flush()
 
         return metrics

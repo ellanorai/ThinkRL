@@ -83,7 +83,12 @@ class GRPOTrainer:
         self.dataset = dataset
         self.reward_fn = reward_fn
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.use_vllm = use_vllm
+        # One client per trainer. Avoid a second, uninitialized sync in the algorithm.
+        self.use_vllm = use_vllm or bool(getattr(config, "use_vllm", False))
+        if config is not None and getattr(config, "use_vllm", False):
+            from dataclasses import replace
+
+            config = replace(config, use_vllm=False)
         self.vllm_client = None
 
         self.config = config
@@ -157,6 +162,7 @@ class GRPOTrainer:
         eval_every: int = 0,
         eval_batch_size: int = 8,
         eval_max_new_tokens: int = 128,
+        metric_logger: Any = None,
     ):
         """
         Main training loop.
@@ -324,12 +330,15 @@ class GRPOTrainer:
                 del rollout_data
                 torch.cuda.empty_cache()
 
-                # Log to WandB
-                if is_wandb_active:
-                    wandb_metrics = {
+                # Log scalar metrics
+                if is_wandb_active or metric_logger is not None:
+                    train_metrics = {
                         f"train/{k}": v.item() if isinstance(v, torch.Tensor) else v for k, v in step_metrics.items()
                     }
-                    wandb.log(wandb_metrics, step=step)
+                    if metric_logger is not None:
+                        metric_logger.log(train_metrics, step=step)
+                    if is_wandb_active:
+                        wandb.log(train_metrics, step=step)
 
                 if step % log_interval == 0:
                     loss_val = step_metrics.get("loss", 0.0)

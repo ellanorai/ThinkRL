@@ -159,16 +159,14 @@ class VLLMClient:
         Creates a dedicated CUDA stream for NCCL operations to avoid
         interfering with computation on the default stream.
         """
-        if not self.is_main_process:
+        if not self.is_main_process or self.communicator is not None:
             return
 
         try:
             from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
             from vllm.distributed.utils import StatelessProcessGroup
         except ImportError as e:
-            raise ImportError(
-                "vLLM is required for weight sync. Install with `pip install vllm`."
-            ) from e
+            raise ImportError("vLLM is required for weight sync. Install with `pip install vllm`.") from e
 
         logger.info(f"Initializing NCCL bridge on device {device} (Client Rank {self.client_rank})")
 
@@ -182,8 +180,6 @@ class VLLMClient:
         except Exception as e:
             logger.error(f"Failed to initialize NCCL bridge: {e}")
             raise RuntimeError(f"NCCL init failed. Ensure you are on Linux and 'pynccl' is working: {e}") from e
-
-        self.communicator = PyNcclCommunicator(pg, device=device)
 
         # Dedicated CUDA stream for NCCL weight transfer
         if isinstance(device, torch.device) and device.type == "cuda":
@@ -264,9 +260,7 @@ class VLLMClient:
             fsdp_ctx = FSDP.summon_full_params(model, writeback=False, rank0_only=True)
 
         stream_ctx = (
-            torch.cuda.stream(self._nccl_stream)
-            if self._nccl_stream is not None
-            else contextlib.nullcontext()
+            torch.cuda.stream(self._nccl_stream) if self._nccl_stream is not None else contextlib.nullcontext()
         )
 
         with fsdp_ctx, stream_ctx:

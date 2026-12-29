@@ -56,8 +56,10 @@ def vapo(
     rollouts_per_prompt: Annotated[
         int, Option("--rollouts-per-prompt", "-g", help="Completions sampled per prompt")
     ] = 1,
-    num_train_epochs: Annotated[int, Option("--num-train-epochs", "--epochs", help="VAPO epochs per rollout")] = 2,
+    epochs: Annotated[int, Option("--epochs", "--num-train-epochs", min=1, help="Dataset passes")] = 1,
+    update_epochs: Annotated[int, Option("--update-epochs", min=1, help="VAPO epochs per rollout")] = 2,
     per_device_train_batch_size: Annotated[int, Option("--batch-size", "-b", help="VAPO mini-batch size")] = 64,
+    lora_r: Annotated[int, Option("--lora-r", min=0, help="Policy LoRA rank (0 disables LoRA)")] = 0,
     max_new_tokens: Annotated[int, Option("--max-new-tokens", help="Generation budget per prompt")] = 256,
     bf16: Annotated[bool, Option("--bf16/--no-bf16", help="Use bfloat16 precision")] = True,
     trust_remote_code: Annotated[
@@ -89,7 +91,7 @@ def vapo(
     typer.echo(f"Clip range: [{epsilon_low}, {epsilon_high}]")
     typer.echo(f"Adaptive GAE alpha: {adaptive_gae_alpha}")
     typer.echo(f"Rollouts per prompt: {rollouts_per_prompt}")
-    typer.echo(f"Epochs per rollout: {num_train_epochs}")
+    typer.echo(f"Epochs per rollout: {update_epochs}")
     typer.echo(f"Batch size: {per_device_train_batch_size}")
     typer.echo(f"BF16: {bf16}")
     typer.echo()
@@ -107,7 +109,12 @@ def vapo(
 
     typer.echo("Loading models...")
     policy_model = get_model(
-        model, model_type="actor", bf16=bf16, trust_remote_code=trust_remote_code, use_flash_attention=False
+        model,
+        model_type="actor",
+        lora_rank=lora_r,
+        bf16=bf16,
+        trust_remote_code=trust_remote_code,
+        use_flash_attention=False,
     )
     value_model_inst = get_model(
         value_model or model,
@@ -148,14 +155,9 @@ def vapo(
         if reward_tokenizer.pad_token is None:
             reward_tokenizer.pad_token = reward_tokenizer.eos_token
 
-        @torch.no_grad()
-        def reward_fn(prompts: list[str], completions: list[str], **_kwargs) -> torch.Tensor:
-            reward_model_inst.eval()
-            texts = [p + c for p, c in zip(prompts, completions, strict=True)]
-            encoded = reward_tokenizer(
-                texts, return_tensors="pt", padding=True, truncation=True, max_length=max_length
-            )
-            return reward_model_inst(**encoded)
+        from thinkrl.cli.reward_callback import model_reward
+
+        reward_fn = model_reward(reward_model_inst, reward_tokenizer, max_length, max_new_tokens)
 
     else:
         typer.echo("Warning: No --reward-model provided. Using dummy len-based reward.")
@@ -176,7 +178,7 @@ def vapo(
             epsilon_high=epsilon_high,
             adaptive_gae_alpha=adaptive_gae_alpha,
             lm_loss_coeff=lm_loss_coeff,
-            n_epochs=num_train_epochs,
+            n_epochs=update_epochs,
             batch_size=per_device_train_batch_size,
         ),
         generation_config=GenerationConfig(
@@ -204,7 +206,9 @@ def vapo(
             err=True,
         )
         raise typer.Exit(code=1)
-    trainer.train(steps=total_steps, batch_size=max(1, per_device_train_batch_size // max(1, rollouts_per_prompt)))
+    trainer.train(
+        steps=total_steps * epochs, batch_size=max(1, per_device_train_batch_size // max(1, rollouts_per_prompt))
+    )
 
     typer.echo("Training complete.")
 

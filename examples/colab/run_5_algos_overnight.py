@@ -708,7 +708,7 @@ def main() -> int:
 
             with (seed_dir / "setup.log").open("w", encoding="utf8", buffering=1) as setup_log:
 
-                def show_setup(line: str, log=setup_log):
+                def show_setup(line: str, log=setup_log, seed=seed):
                     print(f"[seed={seed}] {line}", flush=True)
                     print(line, file=log, flush=True)
 
@@ -781,7 +781,7 @@ def main() -> int:
                 table.writeheader()
                 summary_file.flush()
 
-                def show(message: str, log=prog_log):
+                def show(message: str, log=prog_log, seed=seed):
                     text = f"{datetime.now():%H:%M:%S}  [seed={seed}] {message}"
                     print(text, file=log)
                     print(text, flush=True)

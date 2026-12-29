@@ -5,7 +5,7 @@ ThinkRL CLI Main
 Command-line interface for ThinkRL RLHF training.
 
 Commands:
-    train     - Run GRPO from a config file with a placeholder length reward
+    train     - Run an algorithm command from YAML or JSON
     sft       - Supervised Fine-Tuning (like trl sft)
     dpo       - Direct Preference Optimization
     ppo       - Proximal Policy Optimization
@@ -47,9 +47,9 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
-# Algorithms `thinkrl train` can drive today. The rest are registered but have no trainer
-# wired to a configuration, so naming them explicitly is better than a generic failure.
-TRAINABLE_FROM_CONFIG = {"grpo"}
+TRAINABLE_FROM_CONFIG = set(
+    "copo dapo dpo dr_grpo grpo gspo ipo kto orpo papo ppo prime reinforce reinforce_pp rloo star vapo".split()
+)
 
 
 # Re-exported rather than redefined: tests/test_cli/test_cli_quality_of_life.py imports
@@ -67,19 +67,8 @@ def _resolve_algorithm_name(cfg) -> str:
     return str(name).lower()
 
 
-def _algorithm_field(cfg, field: str, default):
-    algorithm = cfg.algorithm
-    if isinstance(algorithm, dict):
-        return algorithm.get(field, default)
-    return getattr(algorithm, field, default)
-
-
-def _run_training(cfg, resume=None) -> None:
-    """Build a trainer from a configuration and run it.
-
-    Kept deliberately narrow: only algorithms with a trainer that takes a config are
-    accepted, and anything else fails by name rather than doing nothing.
-    """
+def _run_training(cfg, resume=None, *, supplied=None) -> None:
+    """Use the same option validation and training paths as the individual commands."""
     if resume:
         # Checked before anything expensive is loaded: refusing after a model download
         # would waste minutes to report a flag we could reject immediately.
@@ -87,100 +76,17 @@ def _run_training(cfg, resume=None) -> None:
         typer.echo("       See https://github.com/ellanorai/ThinkRL/issues/103", err=True)
         raise typer.Exit(code=1)
 
-    name = _resolve_algorithm_name(cfg)
+    from thinkrl.cli.config_args import training_args
+
+    name = _resolve_algorithm_name(cfg).replace("-", "_")
     if name not in TRAINABLE_FROM_CONFIG:
-        supported = ", ".join(sorted(TRAINABLE_FROM_CONFIG))
-        typer.echo(
-            f"Error: `thinkrl train` cannot drive `{name}` from a config yet. Supported: {supported}.",
-            err=True,
-        )
-        command = name.replace("_", "-")
-        commands = {c.name or c.callback.__name__.replace("_", "-") for c in app.registered_commands}
-        hint = f"thinkrl {command} --help" if command in commands else "thinkrl --help"
-        typer.echo(f"Run `{hint}` to see the available training options.", err=True)
-        raise typer.Exit(code=1)
-
-    import torch
-    from transformers import AutoTokenizer
-
-    from thinkrl.algorithms.grpo import GRPOConfig
-    from thinkrl.data.datasets import RLHFDataset
-    from thinkrl.models.loader import get_model
-    from thinkrl.training.grpo_trainer import GRPOTrainer
-
+        raise typer.BadParameter(f"Unknown algorithm {name}. Choose from {sorted(TRAINABLE_FROM_CONFIG)}")
     if not cfg.data.dataset:
-        typer.echo("Error: config `data.dataset` is required to train.", err=True)
-        raise typer.Exit(code=1)
-
-    ref_name = cfg.model.ref_model_name_or_path or cfg.model.name_or_path
-
-    typer.echo("Loading tokenizer and models...")
-    tokenizer = AutoTokenizer.from_pretrained(
-        cfg.model.name_or_path,
-        padding_side="left",
-        trust_remote_code=cfg.model.trust_remote_code,
-    )
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-
-    model_kwargs = dict(
-        bf16=cfg.distributed.bf16,
-        fp16=cfg.distributed.fp16,
-        trust_remote_code=cfg.model.trust_remote_code,
-        use_flash_attention=cfg.model.use_flash_attention,
-    )
-    policy_model = get_model(cfg.model.name_or_path, model_type="actor", **model_kwargs)
-    ref_model = get_model(ref_name, model_type="ref", **model_kwargs)
-
-    if cfg.model.gradient_checkpointing and hasattr(policy_model, "gradient_checkpointing_enable"):
-        policy_model.gradient_checkpointing_enable()
-
-    typer.echo(f"Loading dataset: {cfg.data.dataset}")
-    dataset = RLHFDataset(
-        dataset_name_or_path=cfg.data.dataset,
-        tokenizer=tokenizer,
-        split=cfg.data.dataset_split,
-        prompt_column=cfg.data.prompt_column,
-        max_length=cfg.data.max_length,
-    )
-
-    def reward_fn(prompts, completions, **kwargs):
-        """Placeholder reward until the config carries one.
-
-        Length-based, so it is obviously a placeholder rather than something that looks
-        trained. `data.reward_fn` is not part of the schema yet.
-        """
-        return torch.tensor([float(len(c)) for c in completions])
-
-    typer.echo("Warning: no reward function in the config schema yet; using a length-based placeholder.")
-
-    trainer = GRPOTrainer(
-        model=policy_model,
-        ref_model=ref_model,
-        tokenizer=tokenizer,
-        dataset=dataset,
-        reward_fn=reward_fn,
-        config=GRPOConfig(
-            learning_rate=_algorithm_field(cfg, "learning_rate", 1e-6),
-            group_size=_algorithm_field(cfg, "group_size", 64),
-            beta=_algorithm_field(cfg, "beta", 0.04),
-            n_epochs=_algorithm_field(cfg, "n_epochs", 1),
-        ),
-    )
-
-    batch_size = cfg.distributed.micro_batch_size
-    steps = max(1, len(dataset) // max(1, batch_size))
-    typer.echo(f"Training for {steps} steps at batch size {batch_size}...")
-
-    trainer.train(
-        steps=steps,
-        batch_size=batch_size,
-        checkpoint_dir=cfg.logging.output_dir,
-        save_every=cfg.logging.save_every_n_steps,
-        max_checkpoints=cfg.logging.save_total_limit,
-    )
-
-    typer.echo(f"Training complete. Checkpoints in {cfg.logging.output_dir}")
+        raise typer.BadParameter("config data.dataset is required to train")
+    args = training_args(app, name.replace("_", "-"), cfg, supplied or {})
+    result = app(args=args, standalone_mode=False)
+    if isinstance(result, int) and result:
+        raise typer.Exit(result)
 
 
 def _check_typer():
@@ -225,20 +131,19 @@ if TYPER_AVAILABLE:
         dry_run: Annotated[bool, Option("--dry-run", help="Validate config without running")] = False,
     ):
         """
-        Run GRPO with a placeholder length reward. Use the dedicated
-        `thinkrl <algo>` commands for task training. Run `thinkrl --help` to list them.
+        Run an algorithm from YAML or JSON. Use cli for command-specific options.
 
         Example:
             thinkrl train --config configs/algos/grpo_config.yaml --dry-run
         """
-        from thinkrl.config import load_config, merge_configs
+        import yaml
 
-        # Load config
-        cfg = load_config(config)
+        from thinkrl.config import ThinkRLConfig
+
+        supplied = yaml.safe_load(config.read_text(encoding="utf-8")) or {}
 
         # Apply overrides
         if overrides:
-            override_dict = {}
             for override in overrides:
                 if "=" not in override:
                     typer.echo(f"Invalid override format: {override} (expected key=value)")
@@ -249,8 +154,12 @@ if TYPER_AVAILABLE:
                     value = json.loads(value)
                 except json.JSONDecodeError:
                     pass  # Keep as string
-                override_dict[key] = value
-            cfg = merge_configs(cfg, override_dict)
+                target = supplied
+                *parts, leaf = key.split(".")
+                for part in parts:
+                    target = target.setdefault(part, {})
+                target[leaf] = value
+        cfg = ThinkRLConfig.from_dict(supplied)
 
         # Validate
         errors = cfg.validate()
@@ -266,11 +175,11 @@ if TYPER_AVAILABLE:
             return
 
         # Run training
-        typer.echo(f"Starting training with algorithm: {cfg.algorithm.name}")
+        typer.echo(f"Starting training with algorithm: {_resolve_algorithm_name(cfg)}")
         typer.echo(f"Model: {cfg.model.name_or_path}")
         typer.echo(f"Strategy: {cfg.distributed.strategy}")
 
-        _run_training(cfg, resume=resume)
+        _run_training(cfg, resume=resume, supplied=supplied)
 
     @app.command()
     def generate(

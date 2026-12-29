@@ -41,6 +41,7 @@ def grpo(
     learning_rate: Annotated[float, Option("--learning-rate", "--lr", help="Learning rate")] = 1e-6,
     kl_coeff: Annotated[float, Option("--kl-coeff", help="KL penalty coefficient")] = 0.04,
     group_size: Annotated[int, Option("--group-size", "-g", help="Group size")] = 64,
+    update_epochs: Annotated[int, Option("--update-epochs", min=1, help="Optimization passes per rollout")] = 1,
     num_train_epochs: Annotated[int, Option("--num-train-epochs", "--epochs", help="Number of training epochs")] = 1,
     per_device_train_batch_size: Annotated[int, Option("--batch-size", "-b", help="Per-device batch size")] = 4,
     lora_r: Annotated[int | None, Option("--lora-r", help="LoRA rank (enables LoRA if set)")] = None,
@@ -315,7 +316,7 @@ def grpo(
             learning_rate=learning_rate,
             group_size=group_size,
             beta=kl_coeff,
-            n_epochs=1,
+            n_epochs=update_epochs,
         ),
         use_vllm=(str(use_vllm).lower() == "true"),
         vllm_group_port=vllm_group_port,
@@ -340,7 +341,11 @@ def grpo(
             err=True,
         )
         raise typer.Exit(code=1)
-    trainer.train(steps=total_steps, batch_size=per_device_train_batch_size)
+    try:
+        trainer.train(steps=total_steps, batch_size=per_device_train_batch_size, metric_logger=metric_logger)
+    finally:
+        if metric_logger is not None:
+            metric_logger.finish()
 
     typer.echo("Training complete.")
 

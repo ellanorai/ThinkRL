@@ -349,9 +349,6 @@ def create_ipo(
     # Pass remaining kwargs to Algorithm init
     algo_kwargs = {k: v for k, v in kwargs.items() if k not in config_args}
 
-    if optimizer is None:
-        optimizer = torch.optim.AdamW(policy_model.parameters(), lr=learning_rate)
-
     return IPOAlgorithm(
         policy_model=policy_model,
         ref_model=ref_model,

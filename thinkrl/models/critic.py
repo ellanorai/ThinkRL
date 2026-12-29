@@ -11,7 +11,7 @@ Author: Archit Sood @ EllanorAI
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
@@ -65,7 +65,9 @@ class Critic(nn.Module):
         lora_rank: int = 0,
         lora_alpha: int = 16,
         lora_dropout: float = 0.05,
-        lora_init_type: str = "default",
+        lora_init_type: Literal[
+            "default", "gaussian", "olora", "pissa", "pissa_niter_[number of iters]", "loftq"
+        ] = "default",
         target_modules: list[str] | None = None,
         device_map: str | dict | None = None,
         trust_remote_code: bool = False,

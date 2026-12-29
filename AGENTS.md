@@ -27,8 +27,12 @@ The examples use full weights and small inputs. Choose a smaller local model for
 ## 2. Select the training interface
 
 Use `thinkrl <command> --help` to confirm the flags for the installed version.
-The YAML entry point `thinkrl train --config` supports GRPO with a placeholder
-length reward. Use a dedicated command for a task-specific reward.
+Use `thinkrl train --config` with any of the 17 [templates](configs/algos/).
+Set `data.dataset`. Set `cli.reward_fn` to a trusted Python file for online
+reward callbacks. Use `cli.reward_model` for COPO. For PPO and VAPO, remove
+`cli.reward_fn` if you select `cli.reward_model`. Options in `cli` take precedence.
+All 17 commands accept `--lora-r`. Use `--epochs` for dataset passes and
+`--update-epochs` for optimization passes on the same rollout where available.
 
 | Commands | Training data and feedback | Implementation detail |
 |---|---|---|

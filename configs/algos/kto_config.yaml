@@ -1,0 +1,10 @@
+# Set data.dataset before training. Use cli for additional command options.
+model:
+  name_or_path: HuggingFaceTB/SmolLM2-135M
+
+algorithm:
+  name: kto
+  learning_rate: 1.0e-6
+
+data:
+  dataset: null

@@ -82,7 +82,12 @@ class KTOTrainer:
         self.dataset = dataset
         self.reward_fn = reward_fn
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        self.use_vllm = use_vllm
+        # One client per trainer. Avoid a second, uninitialized sync in the algorithm.
+        self.use_vllm = use_vllm or bool(getattr(config, "use_vllm", False))
+        if config is not None and getattr(config, "use_vllm", False):
+            from dataclasses import replace
+
+            config = replace(config, use_vllm=False)
         self.vllm_client = None
         self.reward_threshold = reward_threshold
 
@@ -271,7 +276,7 @@ class KTOTrainer:
             }
 
             assert self.vllm_client is not None
-            output = self.vllm_client.generate(prompts_text, params, return_logprobs=False)
+            output = self.vllm_client.generate(prompts_text, params, return_logprobs=True)
 
             completions_text = output["text"]
             token_ids_list = output["token_ids"]
@@ -313,7 +318,11 @@ class KTOTrainer:
         else:
             with torch.no_grad():
                 self.algorithm.policy_model.eval()
-                outputs = unwrap_model(self.algorithm.policy_model).generate(
+                from typing import cast
+
+                from thinkrl.models.actor import Actor
+
+                outputs = cast(Actor, unwrap_model(self.algorithm.policy_model)).generate(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
                     max_new_tokens=self.generation_config.max_new_tokens,
